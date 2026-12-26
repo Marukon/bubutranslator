@@ -1,0 +1,166 @@
+<Application x:Class="BubuTranslar.App"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+             xmlns:local="clr-namespace:BubuTranslar"
+             xmlns:conv="clr-namespace:BubuTranslar.Converters"
+             StartupUri="MainWindow.xaml">
+    <Application.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <ui:ThemesDictionary Theme="Light" />
+                <ui:ControlsDictionary />
+            </ResourceDictionary.MergedDictionaries>
+
+            <conv:InverseBooleanToVisibilityConverter x:Key="InverseBooleanToVisibilityConverter" />
+
+            <!-- 全局现代语义 Design Tokens（亮色默认，运行时由 ThemeManager 动态切换暗色） -->
+            <SolidColorBrush x:Key="AccentBrandBrush" Color="#2563EB" />
+            <SolidColorBrush x:Key="AppCanvasBrush" Color="#F8FAFC" />
+            <SolidColorBrush x:Key="TopBarBrush" Color="#F8FAFC" />
+            <SolidColorBrush x:Key="TopBarBorderBrush" Color="#E2E8F0" />
+            <SolidColorBrush x:Key="FooterBarBrush" Color="#F1F5F9" />
+
+            <SolidColorBrush x:Key="TextPrimaryBrush" Color="#1E293B" />
+            <SolidColorBrush x:Key="TextSecondaryBrush" Color="#475569" />
+            <SolidColorBrush x:Key="TextMutedBrush" Color="#94A3B8" />
+
+            <!-- 输入区（冷蓝语义） vs 目标区（翠绿语义）清晰区分 -->
+            <SolidColorBrush x:Key="SourceCardBgBrush" Color="#FFFFFF" />
+            <SolidColorBrush x:Key="SourceCardBorderBrush" Color="#93C5FD" />
+            <SolidColorBrush x:Key="SourceBadgeBgBrush" Color="#DBEAFE" />
+            <SolidColorBrush x:Key="SourceBadgeFgBrush" Color="#1D4ED8" />
+            <SolidColorBrush x:Key="SourceComboBgBrush" Color="#EFF6FF" />
+
+            <SolidColorBrush x:Key="TargetCardBgBrush" Color="#F4FBF7" />
+            <SolidColorBrush x:Key="TargetCardBorderBrush" Color="#6EE7B7" />
+            <SolidColorBrush x:Key="TargetBadgeBgBrush" Color="#D1FAE5" />
+            <SolidColorBrush x:Key="TargetBadgeFgBrush" Color="#047857" />
+            <SolidColorBrush x:Key="TargetComboBgBrush" Color="#ECFDF5" />
+
+            <SolidColorBrush x:Key="SurfaceCardBrush" Color="#F8FAFC" />
+            <SolidColorBrush x:Key="SurfaceElevatedBrush" Color="#FFFFFF" />
+            <SolidColorBrush x:Key="BorderLightBrush" Color="#E2E8F0" />
+            <SolidColorBrush x:Key="DrawerBgBrush" Color="#FFFFFF" />
+
+            <!-- 行内 Diff 高亮 Token -->
+            <SolidColorBrush x:Key="DiffDelBgBrush" Color="#FFE4E6" />
+            <SolidColorBrush x:Key="DiffDelFgBrush" Color="#BE123C" />
+            <SolidColorBrush x:Key="DiffInsBgBrush" Color="#D1FAE5" />
+            <SolidColorBrush x:Key="DiffInsFgBrush" Color="#047857" />
+
+            <!-- 便利贴便签纸 Token -->
+            <SolidColorBrush x:Key="StickyBgBrush" Color="#FFFBEB" />
+            <SolidColorBrush x:Key="StickyLineBrush" Color="#FDE68A" />
+            <SolidColorBrush x:Key="StickyBorderBrush" Color="#F59E0B" />
+            <SolidColorBrush x:Key="StickyFoldBrush" Color="#FDE68A" />
+            <SolidColorBrush x:Key="StickyTextBrush" Color="#451A03" />
+
+            <FontFamily x:Key="AppFont">Microsoft YaHei, Segoe UI Variable, Segoe UI, sans-serif</FontFamily>
+
+            <!-- 顶栏工作区多标签样式（类似 WorkspaceTabs） -->
+            <Style x:Key="WorkspaceTabButtonStyle" TargetType="RadioButton">
+                <Setter Property="Cursor" Value="Hand" />
+                <Setter Property="FontSize" Value="12" />
+                <Setter Property="FontWeight" Value="SemiBold" />
+                <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}" />
+                <Setter Property="Background" Value="Transparent" />
+                <Setter Property="Padding" Value="12,5" />
+                <Setter Property="Margin" Value="2,0" />
+                <Setter Property="FocusVisualStyle" Value="{x:Null}" />
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="RadioButton">
+                            <Border x:Name="TabPill"
+                                    Background="{TemplateBinding Background}"
+                                    CornerRadius="7"
+                                    Padding="{TemplateBinding Padding}"
+                                    BorderThickness="1"
+                                    BorderBrush="Transparent">
+                                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                            </Border>
+                            <ControlTemplate.Triggers>
+                                <Trigger Property="IsMouseOver" Value="True">
+                                    <Setter TargetName="TabPill" Property="Background" Value="#142563EB" />
+                                </Trigger>
+                                <Trigger Property="IsChecked" Value="True">
+                                    <Setter TargetName="TabPill" Property="Background" Value="{DynamicResource SurfaceElevatedBrush}" />
+                                    <Setter TargetName="TabPill" Property="BorderBrush" Value="{DynamicResource BorderLightBrush}" />
+                                    <Setter Property="Foreground" Value="{DynamicResource AccentBrandBrush}" />
+                                </Trigger>
+                                <Trigger Property="IsKeyboardFocused" Value="True">
+                                    <Setter TargetName="TabPill" Property="BorderBrush" Value="{DynamicResource AccentBrandBrush}" />
+                                </Trigger>
+                            </ControlTemplate.Triggers>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+
+            <!-- 现代滑动拨片开关（状态一目了然：滑块 + 开/关文字 + 色彩区分） -->
+            <Style x:Key="ModernToggleSwitchStyle" TargetType="CheckBox">
+                <Setter Property="Cursor" Value="Hand" />
+                <Setter Property="FontSize" Value="12" />
+                <Setter Property="FontWeight" Value="SemiBold" />
+                <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
+                <Setter Property="Tag" Value="#2563EB" />
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="CheckBox">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <Border x:Name="Track"
+                                        Width="48" Height="24"
+                                        CornerRadius="12"
+                                        Background="#94A3B8"
+                                        BorderThickness="1"
+                                        BorderBrush="#64748B"
+                                        SnapsToDevicePixels="True">
+                                    <Grid>
+                                        <TextBlock x:Name="StateText"
+                                                   Text="关"
+                                                   FontSize="10"
+                                                   FontWeight="Bold"
+                                                   Foreground="White"
+                                                   HorizontalAlignment="Right"
+                                                   VerticalAlignment="Center"
+                                                   Margin="0,0,7,0" />
+                                        <Border x:Name="Thumb"
+                                                Width="18" Height="18"
+                                                CornerRadius="9"
+                                                Background="White"
+                                                HorizontalAlignment="Left"
+                                                VerticalAlignment="Center"
+                                                Margin="2,0,0,0">
+                                            <Border.Effect>
+                                                <DropShadowEffect BlurRadius="4" ShadowDepth="1" Opacity="0.22" Color="#0F172A" />
+                                            </Border.Effect>
+                                        </Border>
+                                    </Grid>
+                                </Border>
+                                <ContentPresenter Margin="8,0,0,0" VerticalAlignment="Center" />
+                            </StackPanel>
+                            <ControlTemplate.Triggers>
+                                <Trigger Property="IsChecked" Value="True">
+                                    <Setter TargetName="Track" Property="Background" Value="{Binding Tag, RelativeSource={RelativeSource TemplatedParent}}" />
+                                    <Setter TargetName="Track" Property="BorderBrush" Value="{Binding Tag, RelativeSource={RelativeSource TemplatedParent}}" />
+                                    <Setter TargetName="Thumb" Property="HorizontalAlignment" Value="Right" />
+                                    <Setter TargetName="Thumb" Property="Margin" Value="0,0,2,0" />
+                                    <Setter TargetName="StateText" Property="Text" Value="开" />
+                                    <Setter TargetName="StateText" Property="HorizontalAlignment" Value="Left" />
+                                    <Setter TargetName="StateText" Property="Margin" Value="8,0,0,0" />
+                                </Trigger>
+                                <Trigger Property="IsEnabled" Value="False">
+                                    <Setter TargetName="Track" Property="Opacity" Value="0.5" />
+                                </Trigger>
+                                <Trigger Property="IsKeyboardFocused" Value="True">
+                                    <Setter TargetName="Track" Property="BorderBrush" Value="#1D4ED8" />
+                                    <Setter TargetName="Track" Property="BorderThickness" Value="2" />
+                                </Trigger>
+                            </ControlTemplate.Triggers>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+        </ResourceDictionary>
+    </Application.Resources>
+</Application>

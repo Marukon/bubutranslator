@@ -1,0 +1,168 @@
+<UserControl x:Class="BubuTranslar.InferenceSettingsPanel"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+             FontFamily="{StaticResource AppFont}" FontSize="13" Foreground="#1E293B">
+    <UserControl.Resources>
+        <Style x:Key="Hint" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="#526277"/>
+            <Setter Property="TextWrapping" Value="Wrap"/>
+        </Style>
+        <Style x:Key="FieldLabel" TargetType="Label">
+            <Setter Property="Foreground" Value="#1E293B"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Padding" Value="0"/>
+            <Setter Property="Margin" Value="0,0,0,6"/>
+        </Style>
+    </UserControl.Resources>
+
+    <Grid Margin="0,8,0,0">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+            <StackPanel Margin="0,0,6,8">
+                <StackPanel Margin="0,4,0,14">
+                    <TextBlock Text="推理设置" FontSize="20" FontWeight="SemiBold"/>
+                    <DockPanel Margin="0,5,0,0">
+                        <Ellipse DockPanel.Dock="Left" Width="7" Height="7" Fill="{Binding StatusColor}" Margin="1,5,7,0" VerticalAlignment="Top"/>
+                        <TextBlock Text="{Binding StatusDetail}" Style="{StaticResource Hint}"/>
+                    </DockPanel>
+                </StackPanel>
+
+                <StackPanel DataContext="{Binding InferenceSettings}" Margin="0,0,0,14">
+                    <Grid IsEnabled="{Binding CanEdit}">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="168"/>
+                            <ColumnDefinition Width="16"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel>
+                            <Label Content="推理引擎" Target="{Binding ElementName=EngineInput}" Style="{StaticResource FieldLabel}"/>
+                            <ComboBox x:Name="EngineInput" ItemsSource="{Binding EngineChoices}" DisplayMemberPath="Label"
+                                      SelectedValuePath="Value" SelectedValue="{Binding Engine, Mode=TwoWay}" MinHeight="34"
+                                      AutomationProperties.Name="推理引擎"/>
+                        </StackPanel>
+                        <StackPanel Grid.Column="2">
+                            <Label Content="Vulkan 显卡" Target="{Binding ElementName=AdapterInput}" Style="{StaticResource FieldLabel}"/>
+                            <ComboBox x:Name="AdapterInput" ItemsSource="{Binding AdapterChoices}" DisplayMemberPath="Label"
+                                      SelectedValuePath="Key" SelectedValue="{Binding AdapterSelection, Mode=TwoWay}"
+                                      IsEnabled="{Binding CanSelectAdapter}" MinHeight="34" AutomationProperties.Name="Vulkan 显卡"/>
+                        </StackPanel>
+                    </Grid>
+                    <TextBlock Text="{Binding EngineHint}" Style="{StaticResource Hint}" Margin="0,6,0,0"/>
+                </StackPanel>
+
+                <Border Background="{StaticResource SurfaceCardBrush}" BorderBrush="{StaticResource BorderLightBrush}"
+                        BorderThickness="1" CornerRadius="8" Padding="14" DataContext="{Binding InferenceSettings}">
+                    <StackPanel>
+                        <DockPanel LastChildFill="True" Margin="0,0,0,12">
+                            <ui:Button DockPanel.Dock="Right" Content="填入推荐值" Command="{Binding RecommendCommand}"
+                                       Appearance="Secondary" Padding="10,5" Margin="12,0,0,0" VerticalAlignment="Center"/>
+                            <StackPanel VerticalAlignment="Center">
+                                <TextBlock Text="日常翻译" FontWeight="SemiBold" FontSize="14"/>
+                                <TextBlock Text="{Binding RecommendedThreads, StringFormat={}{0} 线程 · 上下文 2048}" Margin="0,3,0,0"
+                                           Style="{StaticResource Hint}"/>
+                            </StackPanel>
+                        </DockPanel>
+                        <Grid IsEnabled="{Binding CanEdit}">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="16"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel>
+                                <Label Content="CPU 线程数" Target="{Binding ElementName=ThreadsInput}" Style="{StaticResource FieldLabel}"/>
+                                <TextBox x:Name="ThreadsInput" Text="{Binding Threads, UpdateSourceTrigger=PropertyChanged}" MinHeight="34"
+                                         VerticalContentAlignment="Center" AutomationProperties.Name="CPU 线程数"/>
+                                <TextBlock Text="填 0 由程序自动分配。" Style="{StaticResource Hint}" Margin="0,5,0,0"/>
+                            </StackPanel>
+                            <StackPanel Grid.Column="2">
+                                <Label Content="上下文长度" Target="{Binding ElementName=ContextInput}" Style="{StaticResource FieldLabel}"/>
+                                <TextBox x:Name="ContextInput" Text="{Binding ContextSize, UpdateSourceTrigger=PropertyChanged}" MinHeight="34"
+                                         VerticalContentAlignment="Center" AutomationProperties.Name="上下文长度"/>
+                                <TextBlock Text="单位：词元。填 0 使用 2048；长文可调大。" Style="{StaticResource Hint}" Margin="0,5,0,0"/>
+                            </StackPanel>
+                        </Grid>
+                    </StackPanel>
+                </Border>
+
+                <Expander Header="高级设置 · 端口与 GPU" Margin="0,10,0,0" DataContext="{Binding InferenceSettings}">
+                    <Grid IsEnabled="{Binding CanEdit}" Margin="0,3,0,6">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="16"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel>
+                            <Label Content="本地端口" Target="{Binding ElementName=PortInput}" Style="{StaticResource FieldLabel}"/>
+                            <TextBox x:Name="PortInput" Text="{Binding BackendPort, UpdateSourceTrigger=PropertyChanged}" MinHeight="34"
+                                     VerticalContentAlignment="Center" AutomationProperties.Name="本地端口"/>
+                            <TextBlock Text="端口冲突时再改。" Style="{StaticResource Hint}" Margin="0,5,0,0"/>
+                        </StackPanel>
+                        <StackPanel Grid.Column="2" IsEnabled="{Binding UsesGpuTuning}">
+                            <Label Content="GPU 卸载层数" Target="{Binding ElementName=GpuInput}" Style="{StaticResource FieldLabel}"/>
+                            <TextBox x:Name="GpuInput" Text="{Binding GpuLayers, UpdateSourceTrigger=PropertyChanged}" MinHeight="34"
+                                     VerticalContentAlignment="Center" AutomationProperties.Name="GPU 卸载层数"/>
+                            <TextBlock Text="填 0 按可用显存自动分配。" Style="{StaticResource Hint}" Margin="0,5,0,0"/>
+                        </StackPanel>
+                    </Grid>
+                </Expander>
+
+                <Expander Header="设备信息" Margin="0,8,0,0">
+                    <StackPanel Margin="0,3,0,6">
+                        <TextBlock Text="{Binding HardwareInfo.CpuName}" TextWrapping="Wrap" FontWeight="SemiBold"/>
+                        <TextBlock Text="{Binding HardwareInfo.LogicalCores, StringFormat={}{0} 个逻辑处理器}" Style="{StaticResource Hint}" Margin="0,5,0,0"/>
+                        <TextBlock Text="{Binding HardwareInfo.TotalRamGb, StringFormat={}内存 {0} GB}" Style="{StaticResource Hint}" Margin="0,3,0,0"/>
+                        <TextBlock Text="{Binding HardwareInfo.InstructionSetSupport, StringFormat={}CPU 指令集：{0}}" Style="{StaticResource Hint}" Margin="0,3,0,0"/>
+                        <TextBlock Text="{Binding ActiveBackendKernel, StringFormat={}引擎内核：{0}}" Style="{StaticResource Hint}" Margin="0,3,0,0"/>
+                    </StackPanel>
+                </Expander>
+            </StackPanel>
+        </ScrollViewer>
+
+        <Border Grid.Row="1" BorderBrush="{StaticResource BorderLightBrush}" BorderThickness="0,1,0,0"
+                Padding="0,10,0,0" DataContext="{Binding InferenceSettings}">
+            <StackPanel>
+                <TextBlock Text="{Binding Feedback}" Margin="0,0,0,8" AutomationProperties.LiveSetting="Polite">
+                    <TextBlock.Style>
+                        <Style TargetType="TextBlock" BasedOn="{StaticResource Hint}">
+                            <Style.Triggers>
+                                <DataTrigger Binding="{Binding HasError}" Value="True">
+                                    <Setter Property="Foreground" Value="#B42318"/>
+                                </DataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </TextBlock.Style>
+                </TextBlock>
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                    <ui:Button Content="撤销修改" Command="{Binding RevertCommand}" Appearance="Secondary"
+                               MinHeight="36" Padding="12,6" Margin="0,0,8,0"/>
+                    <ui:Button Content="{Binding ApplyLabel}" Command="{Binding ApplyCommand}" Appearance="Primary"
+                               MinHeight="36" MinWidth="114" Padding="12,6">
+                        <ui:Button.Style>
+                            <Style TargetType="ui:Button" BasedOn="{StaticResource {x:Type ui:Button}}">
+                                <Style.Triggers>
+                                    <Trigger Property="IsEnabled" Value="False">
+                                        <Setter Property="Template">
+                                            <Setter.Value>
+                                                <ControlTemplate TargetType="ui:Button">
+                                                    <Border Background="#E2E8F0" BorderBrush="#CBD5E1" BorderThickness="1"
+                                                            CornerRadius="4" Padding="{TemplateBinding Padding}">
+                                                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"
+                                                                          TextElement.Foreground="#475569"/>
+                                                    </Border>
+                                                </ControlTemplate>
+                                            </Setter.Value>
+                                        </Setter>
+                                    </Trigger>
+                                </Style.Triggers>
+                            </Style>
+                        </ui:Button.Style>
+                    </ui:Button>
+                </StackPanel>
+            </StackPanel>
+        </Border>
+    </Grid>
+</UserControl>

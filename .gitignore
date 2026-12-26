@@ -1,0 +1,28 @@
+# .NET build and publish outputs
+bin/
+obj/
+publish/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+.vs/
+
+# Local model weights and runtime data
+/models/
+!BubuTranslar/Models/
+*.gguf
+logs/
+*.log
+*.tmp
+
+# Scratch / temporary files
+BubuTranslar/scratch/
+
+# Editors and OS files
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini

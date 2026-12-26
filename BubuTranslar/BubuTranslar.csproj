@@ -1,0 +1,48 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseWPF>true</UseWPF>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>app.ico</ApplicationIcon>
+
+    <!-- 程序信息与元数据 -->
+    <AssemblyTitle>布布翻译</AssemblyTitle>
+    <Product>布布翻译</Product>
+    <Company>布布翻译</Company>
+    <Authors>布布</Authors>
+    <Copyright>Lovingly created by Bubu for Yier. ❤️</Copyright>
+    <Description>基于腾讯混元翻译大模型与微软现代 Fluent 界面的智能翻译工具</Description>
+    <AssemblyVersion>1.0.0.0</AssemblyVersion>
+    <FileVersion>1.0.0.0</FileVersion>
+
+    <!-- 单文件 + 依赖 .NET 10 框架编译发布规范 -->
+    <PublishSingleFile>true</PublishSingleFile>
+    <SelfContained>false</SelfContained>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <DebugType>embedded</DebugType>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Markdig.Wpf" Version="0.5.0.1" />
+    <PackageReference Include="WPF-UI" Version="4.3.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Content Remove="app.ico" />
+    <Resource Include="app.ico" />
+    <Compile Remove="**\*_Content.g.cs" />
+  </ItemGroup>
+
+  <!-- 自动复制后台推理运行时到构建与发布输出目录，但不打包进 exe 单文件内部 (避免体积虚胖翻倍) -->
+  <ItemGroup>
+    <None Update="runtimes\**\*">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+      <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
+    </None>
+  </ItemGroup>
+</Project>
