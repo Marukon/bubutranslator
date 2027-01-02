@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.13.0" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="3.0.2" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="..\BubuTranslar\Models\LanguageOption.cs" Link="Models\LanguageOption.cs" />
+    <Compile Include="..\BubuTranslar\Models\TranslationMode.cs" Link="Models\TranslationMode.cs" />
+    <Compile Include="..\BubuTranslar\Services\LanguageDetector.cs" Link="Services\LanguageDetector.cs" />
+    <Compile Include="..\BubuTranslar\Services\HunyuanPromptEngine.cs" Link="Services\HunyuanPromptEngine.cs" />
+    <Compile Include="..\BubuTranslar\Services\StreamingUiCoordinator.cs" Link="Services\StreamingUiCoordinator.cs" />
+  </ItemGroup>
+
+</Project>

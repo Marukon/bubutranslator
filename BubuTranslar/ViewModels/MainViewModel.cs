@@ -77,7 +77,9 @@ public class MainViewModel : INotifyPropertyChanged
     private string _downloadProgressText = string.Empty;
     private string _downloadSpeedText = string.Empty;
 
+    private readonly DictionaryModeState _dictionaryModeState;
     private CancellationTokenSource? _translationCts;
+    private StreamingFlushController? _activeStreamController;
     private long _activeTranslationId;
 
     public event PropertyChangedEventHandler? PropertyChanged;
@@ -98,6 +100,8 @@ public class MainViewModel : INotifyPropertyChanged
         _selectedSourceLanguage = Languages.FirstOrDefault(l => l.Code == _config.DefaultSourceCode) ?? Languages[0];
         _selectedTargetLanguage = TargetLanguages.FirstOrDefault(l => l.Code == _config.DefaultTargetCode) ?? TargetLanguages[0];
         _selectedTranslationMode = TranslationModeOptions.FirstOrDefault(o => o.Mode == _config.TranslationMode) ?? TranslationModeOptions[0];
+        _dictionaryModeState = new DictionaryModeState(_config.TranslationMode, _sourceText);
+        _lastIsDictionary = _dictionaryModeState.IsCurrentDictionary;
 
         Models = [];
         DownloadableModels = new ObservableCollection<DownloadableModelOption>(DownloadableModelOption.GetPresetModels());
@@ -415,7 +419,7 @@ public class MainViewModel : INotifyPropertyChanged
         {
             if (SetField(ref _sourceText, value))
             {
-                bool currentIsDict = IsCurrentDictionary;
+                bool currentIsDict = _dictionaryModeState.UpdateSourceText(value);
                 if (_lastIsDictionary != currentIsDict)
                 {
                     _lastIsDictionary = currentIsDict;
@@ -710,6 +714,7 @@ public class MainViewModel : INotifyPropertyChanged
             {
                 _selectedTranslationMode = value;
                 _config.TranslationMode = value.Mode;
+                _dictionaryModeState.UpdateTranslationMode(value.Mode);
                 _config.Save();
                 OnPropertyChanged();
                 OnPropertyChanged(nameof(CurrentTranslationMode));
@@ -734,6 +739,7 @@ public class MainViewModel : INotifyPropertyChanged
             {
                 _config.TranslationMode = value;
                 _selectedTranslationMode = TranslationModeOptions.FirstOrDefault(o => o.Mode == value) ?? TranslationModeOptions[0];
+                _dictionaryModeState.UpdateTranslationMode(value);
                 _config.Save();
                 OnPropertyChanged();
                 OnPropertyChanged(nameof(SelectedTranslationMode));
@@ -824,12 +830,7 @@ public class MainViewModel : INotifyPropertyChanged
         }
     }
 
-    public bool IsCurrentDictionary => CurrentTranslationMode switch
-    {
-        TranslationMode.Dictionary => true,
-        TranslationMode.Translate => false,
-        _ => HunyuanPromptEngine.IsDictionaryCandidate(SourceText)
-    };
+    public bool IsCurrentDictionary => _dictionaryModeState.IsCurrentDictionary;
     public bool CanSwapContent => !IsCurrentDictionary;
     public string TargetCardTitle => IsCurrentDictionary ? "📖 混元词典解析" : "混元译文";
 
@@ -1140,20 +1141,17 @@ public class MainViewModel : INotifyPropertyChanged
         _translationCts = new CancellationTokenSource();
         var ct = _translationCts.Token;
 
-        bool isDict = CurrentTranslationMode switch
-        {
-            TranslationMode.Dictionary => true,
-            TranslationMode.Translate => false,
-            _ => HunyuanPromptEngine.IsDictionaryCandidate(currentSource)
-        };
+        bool isDict = IsCurrentDictionary;
 
         IsTranslating = true;
         TargetText = string.Empty;
         SpeedStats = isDict ? "📖 正在查词典中..." : "正在思考中...";
 
-        var sw = Stopwatch.StartNew();
-        int tokenCount = 0;
-        var resultBuilder = new StringBuilder();
+        var streamController = new StreamingFlushController(
+            isDict,
+            text => TargetText = text,
+            stats => SpeedStats = stats);
+        _activeStreamController = streamController;
 
         try
         {
@@ -1177,31 +1175,20 @@ public class MainViewModel : INotifyPropertyChanged
             {
                 if (ct.IsCancellationRequested || Interlocked.Read(ref _activeTranslationId) != sessionId)
                 {
+                    if (Interlocked.Read(ref _activeTranslationId) == sessionId)
+                    {
+                        streamController.FlushPendingOnCancel();
+                    }
                     return;
                 }
 
-                tokenCount++;
-                resultBuilder.Append(chunk);
-                TargetText = resultBuilder.ToString();
-
-                double elapsed = sw.Elapsed.TotalSeconds;
-                if (elapsed > 0.05)
-                {
-                    double speed = tokenCount / elapsed;
-                    string speedPrefix = isDict ? "📖 词典解析" : "⚡";
-                    SpeedStats = $"{speedPrefix} {speed:F1} 字/秒 · 耗时 {elapsed:F2}s";
-                }
+                streamController.AppendToken(chunk);
             }
 
             if (Interlocked.Read(ref _activeTranslationId) == sessionId)
             {
-                sw.Stop();
-                double totalSec = sw.Elapsed.TotalSeconds;
-                double finalSpeed = totalSec > 0 ? tokenCount / totalSec : 0;
-                string finishPrefix = isDict ? "📖 词典解析完成" : "⚡ 翻译完成";
-                SpeedStats = $"{finishPrefix} · {finalSpeed:F1} 字/秒 · 共 {tokenCount} 字 · 耗时 {totalSec:F2}s";
-
-                string finalText = resultBuilder.ToString().Trim();
+                string fullText = streamController.Complete();
+                string finalText = fullText.Trim();
                 if (!string.IsNullOrWhiteSpace(finalText) && !string.IsNullOrWhiteSpace(currentSource))
                 {
                     RecordHistory(currentSource, finalText, isDict, SelectedSourceLanguage.ChineseName, targetLang.ChineseName);
@@ -1212,6 +1199,7 @@ public class MainViewModel : INotifyPropertyChanged
         {
             if (Interlocked.Read(ref _activeTranslationId) == sessionId)
             {
+                streamController.FlushPendingOnCancel();
                 SpeedStats = "已停止翻译";
             }
         }
@@ -1227,6 +1215,7 @@ public class MainViewModel : INotifyPropertyChanged
         {
             if (Interlocked.Read(ref _activeTranslationId) == sessionId)
             {
+                Interlocked.CompareExchange(ref _activeStreamController, null, streamController);
                 IsTranslating = false;
             }
         }
@@ -1262,8 +1251,10 @@ public class MainViewModel : INotifyPropertyChanged
 
     public void StopTranslation()
     {
+        var controller = Interlocked.Exchange(ref _activeStreamController, null);
         Interlocked.Increment(ref _activeTranslationId);
         _translationCts?.Cancel();
+        controller?.FlushPendingOnCancel();
         IsTranslating = false;
         SpeedStats = "已停止翻译";
     }
