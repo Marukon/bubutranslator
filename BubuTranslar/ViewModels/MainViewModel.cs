@@ -1284,50 +1284,36 @@ public class MainViewModel : INotifyPropertyChanged
         }
 
         // 规则 B：凡是点了切换，不在选择自动，除非用户再选择自动。
-        // 解析当前源语言与目标语言的实际语种
-        string currentSourceCode = isSourceAuto
-            ? (string.IsNullOrWhiteSpace(SourceText) ? "zh" : LanguageDetector.DetectScript(SourceText))
-            : SelectedSourceLanguage.Code;
-
-        string currentTargetCode = isTargetSmart
-            ? LanguageDetector.ResolveSmartTarget(SelectedSourceLanguage, SourceText, SelectedTargetLanguage)
-            : SelectedTargetLanguage.Code;
-
-        // 如果二者解析出来代码相同（例如都是 zh），则目标转为 en
-        if (currentSourceCode == currentTargetCode)
-        {
-            currentTargetCode = currentSourceCode == "zh" ? "en" : "zh";
-        }
-
-        // 互换实际语种：新源语言 = 原目标语种，新目标语言 = 原源语言（两者均为固定语言）
-        var newSource = Languages.FirstOrDefault(l => !l.IsAutoDetect && l.Code == currentTargetCode)
-                     ?? Languages.FirstOrDefault(l => !l.IsAutoDetect && l.Code == "zh")
-                     ?? Languages[1];
-
-        var newTarget = TargetLanguages.FirstOrDefault(l => !l.IsSmartTarget && l.Code == currentSourceCode)
-                     ?? TargetLanguages.FirstOrDefault(l => !l.IsSmartTarget && l.Code == "en")
-                     ?? TargetLanguages[1];
-
-        SelectedSourceLanguage = newSource;
-        SelectedTargetLanguage = newTarget;
-
-        // 交换文本
-        if (!string.IsNullOrEmpty(TargetText))
-        {
-            string nextSource = TargetText;
-            TargetText = string.Empty;
-            SourceText = nextSource;
-        }
-        else if (!string.IsNullOrWhiteSpace(SourceText))
-        {
-            TriggerRealtimeTranslation();
-        }
+        SwapResolvedLanguages(isSourceAuto, isTargetSmart);
+        SwapTargetToSourceText();
     }
 
     public void SwapContent()
     {
         if (!CanSwapContent) return;
 
+        SwapLanguagesForContent();
+        SwapTargetToSourceText();
+    }
+
+    public void SelectionSwapTranslate(string selectedText)
+    {
+        if (string.IsNullOrWhiteSpace(selectedText)) return;
+        selectedText = selectedText.Trim();
+
+        SwapLanguagesForContent();
+
+        TargetText = string.Empty;
+        SourceText = selectedText;
+
+        if (!_config.RealtimeTranslation && BackendStatus == BackendStatus.Ready)
+        {
+            _ = ExecuteTranslateAsync();
+        }
+    }
+
+    private void SwapLanguagesForContent()
+    {
         bool isSourceAuto = SelectedSourceLanguage.IsAutoDetect;
         bool isTargetSmart = SelectedTargetLanguage.IsSmartTarget;
 
@@ -1335,8 +1321,10 @@ public class MainViewModel : INotifyPropertyChanged
         if (isSourceAuto && isTargetSmart)
         {
             // 规则1：如果均为自动智能的，不交换语言设定
+            return;
         }
-        else if (!isSourceAuto && !isTargetSmart)
+
+        if (!isSourceAuto && !isTargetSmart)
         {
             // 规则2：输入输出是固定语言的，输入输出语言设定也自动交换
             var oldSourceCode = SelectedSourceLanguage.Code;
@@ -1347,36 +1335,45 @@ public class MainViewModel : INotifyPropertyChanged
 
             if (newSource != null) SelectedSourceLanguage = newSource;
             if (newTarget != null) SelectedTargetLanguage = newTarget;
+            return;
         }
-        else
+
+        // 规则3：如果一个智能一个手动的，均切换为手动，且交换
+        SwapResolvedLanguages(isSourceAuto, isTargetSmart);
+    }
+
+    private void SwapResolvedLanguages(bool isSourceAuto, bool isTargetSmart)
+    {
+        // 解析当前源语言与目标语言的实际语种
+        string effectiveSourceCode = isSourceAuto
+            ? (string.IsNullOrWhiteSpace(SourceText) ? "zh" : LanguageDetector.DetectScript(SourceText))
+            : SelectedSourceLanguage.Code;
+
+        string effectiveTargetCode = isTargetSmart
+            ? LanguageDetector.ResolveSmartTarget(SelectedSourceLanguage, SourceText, SelectedTargetLanguage)
+            : SelectedTargetLanguage.Code;
+
+        // 如果二者解析出来代码相同（例如都是 zh），则目标转为 en
+        if (effectiveSourceCode == effectiveTargetCode)
         {
-            // 规则3：如果一个智能一个手动的，均切换为手动，且交换
-            string effectiveSourceCode = isSourceAuto
-                ? (string.IsNullOrWhiteSpace(SourceText) ? "zh" : LanguageDetector.DetectScript(SourceText))
-                : SelectedSourceLanguage.Code;
-
-            string effectiveTargetCode = isTargetSmart
-                ? LanguageDetector.ResolveSmartTarget(SelectedSourceLanguage, SourceText, SelectedTargetLanguage)
-                : SelectedTargetLanguage.Code;
-
-            if (effectiveSourceCode == effectiveTargetCode)
-            {
-                effectiveTargetCode = effectiveSourceCode == "zh" ? "en" : "zh";
-            }
-
-            var newSource = Languages.FirstOrDefault(l => !l.IsAutoDetect && l.Code == effectiveTargetCode)
-                         ?? Languages.FirstOrDefault(l => !l.IsAutoDetect && l.Code == "zh")
-                         ?? Languages[1];
-
-            var newTarget = TargetLanguages.FirstOrDefault(l => !l.IsSmartTarget && l.Code == effectiveSourceCode)
-                         ?? TargetLanguages.FirstOrDefault(l => !l.IsSmartTarget && l.Code == "en")
-                         ?? TargetLanguages[1];
-
-            SelectedSourceLanguage = newSource;
-            SelectedTargetLanguage = newTarget;
+            effectiveTargetCode = effectiveSourceCode == "zh" ? "en" : "zh";
         }
 
-        // 交互翻译内容互换：
+        // 互换实际语种：新源语言 = 原目标语种，新目标语言 = 原源语言（两者均为固定语言）
+        var newSource = Languages.FirstOrDefault(l => !l.IsAutoDetect && l.Code == effectiveTargetCode)
+                     ?? Languages.FirstOrDefault(l => !l.IsAutoDetect && l.Code == "zh")
+                     ?? Languages[1];
+
+        var newTarget = TargetLanguages.FirstOrDefault(l => !l.IsSmartTarget && l.Code == effectiveSourceCode)
+                     ?? TargetLanguages.FirstOrDefault(l => !l.IsSmartTarget && l.Code == "en")
+                     ?? TargetLanguages[1];
+
+        SelectedSourceLanguage = newSource;
+        SelectedTargetLanguage = newTarget;
+    }
+
+    private void SwapTargetToSourceText()
+    {
         if (!string.IsNullOrEmpty(TargetText))
         {
             string nextSource = TargetText;
@@ -1386,65 +1383,6 @@ public class MainViewModel : INotifyPropertyChanged
         else if (!string.IsNullOrWhiteSpace(SourceText))
         {
             TriggerRealtimeTranslation();
-        }
-    }
-
-    public void SelectionSwapTranslate(string selectedText)
-    {
-        if (string.IsNullOrWhiteSpace(selectedText)) return;
-        selectedText = selectedText.Trim();
-
-        bool isSourceAuto = SelectedSourceLanguage.IsAutoDetect;
-        bool isTargetSmart = SelectedTargetLanguage.IsSmartTarget;
-
-        if (isSourceAuto && isTargetSmart)
-        {
-            // 保持自动/智能模式，由引擎感知所选文本语种进行反向翻译
-        }
-        else if (!isSourceAuto && !isTargetSmart)
-        {
-            var oldSourceCode = SelectedSourceLanguage.Code;
-            var oldTargetCode = SelectedTargetLanguage.Code;
-
-            var newSource = Languages.FirstOrDefault(l => !l.IsAutoDetect && l.Code == oldTargetCode);
-            var newTarget = TargetLanguages.FirstOrDefault(l => !l.IsSmartTarget && l.Code == oldSourceCode);
-
-            if (newSource != null) SelectedSourceLanguage = newSource;
-            if (newTarget != null) SelectedTargetLanguage = newTarget;
-        }
-        else
-        {
-            string effectiveSourceCode = isSourceAuto
-                ? (string.IsNullOrWhiteSpace(SourceText) ? "zh" : LanguageDetector.DetectScript(SourceText))
-                : SelectedSourceLanguage.Code;
-
-            string effectiveTargetCode = isTargetSmart
-                ? LanguageDetector.ResolveSmartTarget(SelectedSourceLanguage, SourceText, SelectedTargetLanguage)
-                : SelectedTargetLanguage.Code;
-
-            if (effectiveSourceCode == effectiveTargetCode)
-            {
-                effectiveTargetCode = effectiveSourceCode == "zh" ? "en" : "zh";
-            }
-
-            var newSource = Languages.FirstOrDefault(l => !l.IsAutoDetect && l.Code == effectiveTargetCode)
-                         ?? Languages.FirstOrDefault(l => !l.IsAutoDetect && l.Code == "zh")
-                         ?? Languages[1];
-
-            var newTarget = TargetLanguages.FirstOrDefault(l => !l.IsSmartTarget && l.Code == effectiveSourceCode)
-                         ?? TargetLanguages.FirstOrDefault(l => !l.IsSmartTarget && l.Code == "en")
-                         ?? TargetLanguages[1];
-
-            SelectedSourceLanguage = newSource;
-            SelectedTargetLanguage = newTarget;
-        }
-
-        TargetText = string.Empty;
-        SourceText = selectedText;
-
-        if (!_config.RealtimeTranslation && BackendStatus == BackendStatus.Ready)
-        {
-            _ = ExecuteTranslateAsync();
         }
     }
 
