@@ -1145,7 +1145,7 @@
                                                      FontSize="12" Height="30" Margin="0,0,0,8"
                                                      Padding="6,4"/>
 
-                                            <Grid Margin="0,0,0,6">
+                                            <Grid Margin="0,0,0,8">
                                                 <Grid.ColumnDefinitions>
                                                     <ColumnDefinition Width="*" />
                                                     <ColumnDefinition Width="Auto" />
@@ -1161,6 +1161,19 @@
                                                            FontWeight="SemiBold"
                                                            Content="📥 开始下载"/>
                                             </Grid>
+
+                                            <TextBlock Text="SHA-256 校验值 (可选，64 位十六进制):" FontSize="11" Foreground="#64748B" Margin="0,0,0,4"/>
+                                            <TextBox Text="{Binding CustomModelSha256, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                     FontSize="12" Height="30" Margin="0,0,0,6"
+                                                     Padding="6,4"/>
+
+                                            <TextBlock Text="⚠️ 未提供 SHA-256 校验值，下载完成后将跳过完整性校验，请仅从可信来源下载。"
+                                                       Visibility="{Binding ShowCustomSha256Warning, Converter={StaticResource BooleanToVisibilityConverter}}"
+                                                       FontSize="11" Foreground="#B45309" TextWrapping="Wrap" Margin="0,0,0,4"/>
+
+                                            <TextBlock Text="{Binding CustomModelSha256Error}"
+                                                       Visibility="{Binding HasCustomSha256Error, Converter={StaticResource BooleanToVisibilityConverter}}"
+                                                       FontSize="11" Foreground="#DC2626" TextWrapping="Wrap" Margin="0,0,0,4"/>
 
                                             <TextBlock Text="💡 提示：粘贴下载直链后会自动推导文件名；内置 16 线程 aria2 断点续传极速拉取。" FontSize="11" Foreground="#94A3B8"/>
                                         </StackPanel>

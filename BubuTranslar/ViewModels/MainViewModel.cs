@@ -314,7 +314,7 @@ public class MainViewModel : INotifyPropertyChanged
             catch { }
         });
 
-        StartCustomDownloadCommand = new RelayCommand(async _ => await StartCustomDownloadAsync(), _ => !IsDownloading && !string.IsNullOrWhiteSpace(CustomModelUrl));
+        StartCustomDownloadCommand = new RelayCommand(async _ => await StartCustomDownloadAsync(), _ => !IsDownloading && !string.IsNullOrWhiteSpace(CustomModelUrl) && !HasCustomSha256Error);
 
         PrimaryActionCommand = new RelayCommand(async _ =>
         {
@@ -824,6 +824,31 @@ public class MainViewModel : INotifyPropertyChanged
         }
     }
 
+    private string _customModelSha256 = string.Empty;
+    public string CustomModelSha256
+    {
+        get => _customModelSha256;
+        set
+        {
+            if (SetField(ref _customModelSha256, value))
+            {
+                OnPropertyChanged(nameof(ShowCustomSha256Warning));
+                OnPropertyChanged(nameof(CustomModelSha256Error));
+                OnPropertyChanged(nameof(HasCustomSha256Error));
+                CommandManager.InvalidateRequerySuggested();
+            }
+        }
+    }
+
+    public bool ShowCustomSha256Warning => string.IsNullOrWhiteSpace(_customModelSha256);
+
+    public string CustomModelSha256Error =>
+        !string.IsNullOrWhiteSpace(_customModelSha256) && !Aria2DownloadManager.TryNormalizeSha256(_customModelSha256, out _)
+            ? "⚠️ SHA-256 校验值格式无效，请输入 64 位十六进制字符串或留空。"
+            : string.Empty;
+
+    public bool HasCustomSha256Error => !string.IsNullOrEmpty(CustomModelSha256Error);
+
     public bool IsCurrentDictionary => CurrentTranslationMode switch
     {
         TranslationMode.Dictionary => true,
@@ -1084,7 +1109,7 @@ public class MainViewModel : INotifyPropertyChanged
         DownloadSpeedText = "正在初始化 aria2 连接...";
 
         string targetDir = BackendManager.ResolveModelDirectory(_config.ModelDirectory);
-        await _downloadManager.StartDownloadAsync(model.DownloadUrl, targetDir, model.FileName);
+        await _downloadManager.StartDownloadAsync(model.DownloadUrl, targetDir, model.FileName, model.ExpectedSha256);
     }
 
     public async Task StartCustomDownloadAsync()
@@ -1092,6 +1117,12 @@ public class MainViewModel : INotifyPropertyChanged
         if (string.IsNullOrWhiteSpace(CustomModelUrl)) return;
         string url = CustomModelUrl.Trim();
         string fileName = CustomModelFileName.Trim();
+
+        if (!Aria2DownloadManager.TryNormalizeSha256(CustomModelSha256, out string? expectedSha256))
+        {
+            DownloadSpeedText = "❌ SHA-256 校验值格式无效，应为 64 位十六进制字符串。";
+            return;
+        }
 
         if (string.IsNullOrEmpty(fileName))
         {
@@ -1120,11 +1151,15 @@ public class MainViewModel : INotifyPropertyChanged
         CurrentDownloadingModel = null;
         IsDownloading = true;
         DownloadProgressPercent = 0;
-        DownloadProgressText = $"准备下载自定义模型: {fileName}...";
-        DownloadSpeedText = "正在初始化 aria2 连接...";
+        DownloadProgressText = string.IsNullOrEmpty(expectedSha256)
+            ? $"准备下载自定义模型: {fileName} (未提供 SHA-256，将跳过校验)..."
+            : $"准备下载自定义模型: {fileName}...";
+        DownloadSpeedText = string.IsNullOrEmpty(expectedSha256)
+            ? "⚠️ 警告：未提供 SHA-256 校验值，请确保来源可信。正在初始化 aria2 连接..."
+            : "正在初始化 aria2 连接...";
 
         string targetDir = BackendManager.ResolveModelDirectory(_config.ModelDirectory);
-        await _downloadManager.StartDownloadAsync(url, targetDir, fileName);
+        await _downloadManager.StartDownloadAsync(url, targetDir, fileName, expectedSha256);
     }
 
     public async Task ExecuteTranslateAsync()
