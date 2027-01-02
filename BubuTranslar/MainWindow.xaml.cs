@@ -1,11 +1,13 @@
 using System;
 using System.ComponentModel;
 using System.Linq;
+using System.Threading;
 using System.Windows;
 using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
 using BubuTranslar.Models;
+using BubuTranslar.Services;
 using BubuTranslar.ViewModels;
 using Wpf.Ui.Controls;
 
@@ -15,6 +17,10 @@ public partial class MainWindow : FluentWindow
 {
     private MainViewModel? ViewModel => DataContext as MainViewModel;
     private string _currentSelectedText = string.Empty;
+    private readonly MarkdownStreamingRenderCoordinator _markdownCoordinator = new();
+    private FlowDocument? _streamingDocument;
+    private Paragraph? _streamingParagraph;
+    private int _markdownUpdatePending;
 
     public MainWindow()
     {
@@ -67,17 +73,30 @@ public partial class MainWindow : FluentWindow
         if (e.PropertyName == nameof(MainViewModel.TargetText) ||
             e.PropertyName == nameof(MainViewModel.IsCurrentDictionary))
         {
-            Dispatcher.InvokeAsync(UpdateMarkdownDocument);
+            if (ViewModel?.IsCurrentDictionary == true)
+            {
+                ScheduleMarkdownUpdate();
+            }
+        }
+        else if (e.PropertyName == nameof(MainViewModel.IsTranslating))
+        {
+            if (ViewModel?.IsCurrentDictionary == true && !ViewModel.IsTranslating)
+            {
+                ScheduleMarkdownUpdate();
+            }
+        }
+        else if (e.PropertyName == nameof(MainViewModel.IsDarkTheme))
+        {
+            if (ViewModel?.IsCurrentDictionary == true)
+            {
+                ScheduleMarkdownUpdate();
+            }
+            Dispatcher.InvokeAsync(UpdateGrammarDiffDocument);
         }
         else if (e.PropertyName == nameof(MainViewModel.GrammarResult) ||
-                 e.PropertyName == nameof(MainViewModel.IsGrammarPolishing) ||
-                 e.PropertyName == nameof(MainViewModel.IsDarkTheme))
+                 e.PropertyName == nameof(MainViewModel.IsGrammarPolishing))
         {
-            Dispatcher.InvokeAsync(() =>
-            {
-                UpdateMarkdownDocument();
-                UpdateGrammarDiffDocument();
-            });
+            Dispatcher.InvokeAsync(UpdateGrammarDiffDocument);
         }
         else if (e.PropertyName == nameof(MainViewModel.IsStickyNoteOpen) && ViewModel?.IsStickyNoteOpen == true)
         {
@@ -85,51 +104,120 @@ public partial class MainWindow : FluentWindow
         }
     }
 
+    private void ScheduleMarkdownUpdate()
+    {
+        if (Interlocked.Exchange(ref _markdownUpdatePending, 1) != 0)
+            return;
+
+        Dispatcher.InvokeAsync(() =>
+        {
+            Interlocked.Exchange(ref _markdownUpdatePending, 0);
+            UpdateMarkdownDocument();
+        });
+    }
+
+    private void ResetStreamingDocumentReferences()
+    {
+        _streamingDocument = null;
+        _streamingParagraph = null;
+    }
+
     private void UpdateMarkdownDocument()
     {
         if (ViewModel == null) return;
 
-        if (ViewModel.IsCurrentDictionary)
+        if (!ViewModel.IsCurrentDictionary)
         {
-            string text = ViewModel.TargetText;
-            var primaryBrush = TryFindResource("TextPrimaryBrush") as Brush ?? new SolidColorBrush((Color)ColorConverter.ConvertFromString("#1E293B"));
-            var mutedBrush = TryFindResource("TextMutedBrush") as Brush ?? new SolidColorBrush((Color)ColorConverter.ConvertFromString("#94A3B8"));
+            _markdownCoordinator.Reset();
+            ResetStreamingDocumentReferences();
+            return;
+        }
 
-            if (string.IsNullOrWhiteSpace(text))
+        var primaryBrush = TryFindResource("TextPrimaryBrush") as Brush ?? new SolidColorBrush((Color)ColorConverter.ConvertFromString("#1E293B"));
+        var mutedBrush = TryFindResource("TextMutedBrush") as Brush ?? new SolidColorBrush((Color)ColorConverter.ConvertFromString("#94A3B8"));
+        var appFont = (FontFamily)FindResource("AppFont");
+
+        bool isStreamingDocAttached = _streamingDocument != null &&
+                                      _streamingParagraph != null &&
+                                      ReferenceEquals(DictRichTextBox.Document, _streamingDocument);
+
+        _markdownCoordinator.Update(
+            isCurrentDictionary: true,
+            isTranslating: ViewModel.IsTranslating,
+            targetText: ViewModel.TargetText,
+            isStreamingDocumentAttached: isStreamingDocAttached,
+            renderPlaceholder: () =>
             {
+                ResetStreamingDocumentReferences();
                 var emptyDoc = new FlowDocument(new Paragraph(new Run("词典解析结果将通过混元大模型实时流式呈现...")
                 {
                     Foreground = mutedBrush
                 }))
                 {
-                    FontFamily = (FontFamily)FindResource("AppFont"),
+                    FontFamily = appFont,
                     FontSize = 15,
                     PagePadding = new Thickness(4)
                 };
                 DictRichTextBox.Document = emptyDoc;
-                return;
-            }
-
-            try
+            },
+            startPlainTextStream: initialText =>
             {
-                var doc = Markdig.Wpf.Markdown.ToFlowDocument(text);
-                doc.FontFamily = (FontFamily)FindResource("AppFont");
-                doc.FontSize = 15;
-                doc.PagePadding = new Thickness(4);
-                doc.Foreground = primaryBrush;
-                DictRichTextBox.Document = doc;
-            }
-            catch
-            {
-                var fallbackDoc = new FlowDocument(new Paragraph(new Run(text)) { Foreground = primaryBrush })
+                var paragraph = new Paragraph
                 {
-                    FontFamily = (FontFamily)FindResource("AppFont"),
-                    FontSize = 15,
-                    PagePadding = new Thickness(4)
+                    Foreground = primaryBrush
                 };
-                DictRichTextBox.Document = fallbackDoc;
-            }
-        }
+                paragraph.Inlines.Add(new Run(initialText));
+
+                var streamingDoc = new FlowDocument(paragraph)
+                {
+                    FontFamily = appFont,
+                    FontSize = 15,
+                    PagePadding = new Thickness(4),
+                    Foreground = primaryBrush
+                };
+
+                _streamingParagraph = paragraph;
+                _streamingDocument = streamingDoc;
+                DictRichTextBox.Document = streamingDoc;
+            },
+            appendPlainTextDelta: delta =>
+            {
+                _streamingParagraph?.Inlines.Add(new Run(delta));
+            },
+            refreshPlainTextStyle: () =>
+            {
+                if (_streamingDocument != null)
+                {
+                    _streamingDocument.Foreground = primaryBrush;
+                }
+                if (_streamingParagraph != null)
+                {
+                    _streamingParagraph.Foreground = primaryBrush;
+                }
+            },
+            renderFullMarkdown: fullText =>
+            {
+                ResetStreamingDocumentReferences();
+                try
+                {
+                    var doc = Markdig.Wpf.Markdown.ToFlowDocument(fullText);
+                    doc.FontFamily = appFont;
+                    doc.FontSize = 15;
+                    doc.PagePadding = new Thickness(4);
+                    doc.Foreground = primaryBrush;
+                    DictRichTextBox.Document = doc;
+                }
+                catch
+                {
+                    var fallbackDoc = new FlowDocument(new Paragraph(new Run(fullText)) { Foreground = primaryBrush })
+                    {
+                        FontFamily = appFont,
+                        FontSize = 15,
+                        PagePadding = new Thickness(4)
+                    };
+                    DictRichTextBox.Document = fallbackDoc;
+                }
+            });
     }
 
     /// <summary>

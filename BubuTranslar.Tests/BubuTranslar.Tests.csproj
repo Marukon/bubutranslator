@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="3.1.4" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="..\BubuTranslar\Models\DownloadableModelOption.cs" Link="Models\DownloadableModelOption.cs" />
+    <Compile Include="..\BubuTranslar\Models\GrammarModels.cs" Link="Models\GrammarModels.cs" />
+    <Compile Include="..\BubuTranslar\Models\LanguageOption.cs" Link="Models\LanguageOption.cs" />
+    <Compile Include="..\BubuTranslar\Models\TranslationMode.cs" Link="Models\TranslationMode.cs" />
+    <Compile Include="..\BubuTranslar\Services\Aria2DownloadManager.cs" Link="Services\Aria2DownloadManager.cs" />
+    <Compile Include="..\BubuTranslar\Services\GrammarCheckScheduler.cs" Link="Services\GrammarCheckScheduler.cs" />
+    <Compile Include="..\BubuTranslar\Services\GrammarCheckService.cs" Link="Services\GrammarCheckService.cs" />
+    <Compile Include="..\BubuTranslar\Services\HunyuanPromptEngine.cs" Link="Services\HunyuanPromptEngine.cs" />
+    <Compile Include="..\BubuTranslar\Services\LanguageDetector.cs" Link="Services\LanguageDetector.cs" />
+    <Compile Include="..\BubuTranslar\Services\StreamingUiCoordinator.cs" Link="Services\StreamingUiCoordinator.cs" />
+    <Compile Include="..\BubuTranslar\Services\TextDiffService.cs" Link="Services\TextDiffService.cs" />
+  </ItemGroup>
+
+</Project>

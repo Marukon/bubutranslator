@@ -15,6 +15,14 @@ using BubuTranslar.Services;
 
 namespace BubuTranslar.ViewModels;
 
+public enum SettingsTab
+{
+    OutputOptions = 0,
+    InferenceSettings = 1,
+    EngineLogs = 2,
+    ModelDownload = 3
+}
+
 public class RelayCommand(Action<object?> execute, Predicate<object?>? canExecute = null) : ICommand
 {
     private readonly Action<object?> _execute = execute ?? throw new ArgumentNullException(nameof(execute));
@@ -55,6 +63,13 @@ public class MainViewModel : INotifyPropertyChanged
     private string _contextText = string.Empty;
     private string _logsText = string.Empty;
     private bool _isSettingsOpen;
+    private int _selectedSettingsTabIndex = (int)SettingsTab.OutputOptions;
+    private const int LogRefreshIntervalMs = 250;
+    private int _logsDirty;
+    private int _logFlushScheduled;
+    private readonly object _logTimerLock = new();
+    private readonly Timer _logRefreshTimer;
+    private bool _logTimerDisposed;
     private bool _isHistoryOpen;
     private bool _isInitialized;
     private bool _isShuttingDown;
@@ -67,8 +82,8 @@ public class MainViewModel : INotifyPropertyChanged
     private string _grammarStatusText = "纯本地离线运行 · 支持语法纠错与地道润色";
     private bool _isGrammarPolishing;
     private string _grammarPivotText = string.Empty;
+    private readonly GrammarCheckScheduler _grammarScheduler;
     private CancellationTokenSource? _grammarPolishCts;
-    private long _activeGrammarJobId;
 
     // 下载相关状态
     private DownloadableModelOption? _currentDownloadingModel;
@@ -77,13 +92,28 @@ public class MainViewModel : INotifyPropertyChanged
     private string _downloadProgressText = string.Empty;
     private string _downloadSpeedText = string.Empty;
 
+    private readonly DictionaryModeState _dictionaryModeState;
     private CancellationTokenSource? _translationCts;
+    private StreamingFlushController? _activeStreamController;
     private long _activeTranslationId;
 
     public event PropertyChangedEventHandler? PropertyChanged;
 
     public MainViewModel()
     {
+        _logRefreshTimer = new Timer(OnLogRefreshTimerElapsed, null, Timeout.Infinite, Timeout.Infinite);
+        _grammarScheduler = new GrammarCheckScheduler(action =>
+        {
+            var dispatcher = Application.Current?.Dispatcher;
+            if (dispatcher != null)
+            {
+                _ = dispatcher.InvokeAsync(action);
+            }
+            else
+            {
+                action();
+            }
+        });
         _config = TranslationConfig.Load();
         HardwareInfo = HardwareService.DetectHardware();
         InferenceSettings = new InferenceSettingsViewModel(_config, HardwareInfo.RecommendedThreads,
@@ -98,6 +128,8 @@ public class MainViewModel : INotifyPropertyChanged
         _selectedSourceLanguage = Languages.FirstOrDefault(l => l.Code == _config.DefaultSourceCode) ?? Languages[0];
         _selectedTargetLanguage = TargetLanguages.FirstOrDefault(l => l.Code == _config.DefaultTargetCode) ?? TargetLanguages[0];
         _selectedTranslationMode = TranslationModeOptions.FirstOrDefault(o => o.Mode == _config.TranslationMode) ?? TranslationModeOptions[0];
+        _dictionaryModeState = new DictionaryModeState(_config.TranslationMode, _sourceText);
+        _lastIsDictionary = _dictionaryModeState.IsCurrentDictionary;
 
         Models = [];
         DownloadableModels = new ObservableCollection<DownloadableModelOption>(DownloadableModelOption.GetPresetModels());
@@ -135,16 +167,28 @@ public class MainViewModel : INotifyPropertyChanged
             catch { }
         };
 
-        _backendManager.LogReceived += (log) =>
+        _backendManager.LogReceived += (_) =>
         {
-            try
+            Interlocked.Exchange(ref _logsDirty, 1);
+            if (!Volatile.Read(ref _isSettingsOpen) || Volatile.Read(ref _isShuttingDown))
             {
-                Application.Current?.Dispatcher?.InvokeAsync(() =>
-                {
-                    LogsText = string.Join(Environment.NewLine, _backendManager.RecentLogs);
-                });
+                return;
             }
-            catch { }
+
+            if (Interlocked.CompareExchange(ref _logFlushScheduled, 1, 0) == 0)
+            {
+                lock (_logTimerLock)
+                {
+                    if (!_logTimerDisposed && Volatile.Read(ref _isSettingsOpen) && !Volatile.Read(ref _isShuttingDown))
+                    {
+                        _logRefreshTimer.Change(LogRefreshIntervalMs, Timeout.Infinite);
+                    }
+                    else
+                    {
+                        Interlocked.Exchange(ref _logFlushScheduled, 0);
+                    }
+                }
+            }
         };
 
         // 绑定 aria2 下载事件
@@ -213,6 +257,19 @@ public class MainViewModel : INotifyPropertyChanged
         CopyTargetCommand = new RelayCommand(_ => CopyTargetToClipboard());
         OpenSettingsCommand = new RelayCommand(parameter =>
         {
+            if (TryResolveSettingsTabIndex(parameter, out int tabIndex))
+            {
+                bool wasOpen = IsSettingsOpen;
+                SelectedSettingsTabIndex = tabIndex;
+                IsSettingsOpen = true;
+                IsHistoryOpen = false;
+                if (!wasOpen)
+                {
+                    _ = RefreshVulkanDevicesAsync();
+                }
+                return;
+            }
+
             IsSettingsOpen = !IsSettingsOpen;
             if (IsSettingsOpen)
             {
@@ -314,7 +371,7 @@ public class MainViewModel : INotifyPropertyChanged
             catch { }
         });
 
-        StartCustomDownloadCommand = new RelayCommand(async _ => await StartCustomDownloadAsync(), _ => !IsDownloading && !string.IsNullOrWhiteSpace(CustomModelUrl));
+        StartCustomDownloadCommand = new RelayCommand(async _ => await StartCustomDownloadAsync(), _ => !IsDownloading && !string.IsNullOrWhiteSpace(CustomModelUrl) && !HasCustomSha256Error);
 
         PrimaryActionCommand = new RelayCommand(async _ =>
         {
@@ -346,18 +403,20 @@ public class MainViewModel : INotifyPropertyChanged
     public async Task InitializeAsync()
     {
         _isInitialized = true;
-        var defaultModel = Models.FirstOrDefault(m => m.IsRecommended) ?? Models.FirstOrDefault();
-        if (defaultModel != null)
+        var startupModel = ResolvePreferredModel(Models, _config.SelectedModelFileName);
+        if (startupModel != null)
         {
-            _selectedModel = defaultModel;
+            _selectedModel = startupModel;
             OnPropertyChanged(nameof(SelectedModel));
             InferenceSettings.NotifyModelChanged();
-            await _backendManager.StartBackendAsync(defaultModel, _config);
+            await _backendManager.StartBackendAsync(startupModel, _config);
         }
         else
         {
-            // 如果本地没有任何模型，自动打开设置抽屉引导下载
+            // 如果本地没有任何模型，自动打开设置抽屉并切换到模型下载页引导下载
+            SelectedSettingsTabIndex = (int)SettingsTab.ModelDownload;
             IsSettingsOpen = true;
+            IsHistoryOpen = false;
             _ = RefreshVulkanDevicesAsync();
         }
     }
@@ -377,13 +436,91 @@ public class MainViewModel : INotifyPropertyChanged
             Models.Add(m);
         }
 
-        if (Models.Count > 0 && SelectedModel == null)
+        if (Models.Count == 0)
         {
-            SelectedModel = Models.FirstOrDefault(m => m.IsRecommended) ?? Models[0];
+            if (_selectedModel != null)
+            {
+                _selectedModel = null;
+                OnPropertyChanged(nameof(SelectedModel));
+                InferenceSettings.NotifyModelChanged();
+            }
+        }
+        else if (SelectedModel == null)
+        {
+            SelectedModel = ResolvePreferredModel(Models, _config.SelectedModelFileName);
+        }
+        else if (!Models.Contains(SelectedModel))
+        {
+            var matchingCurrent = Models.FirstOrDefault(m =>
+                string.Equals(m.FileName, SelectedModel.FileName, StringComparison.OrdinalIgnoreCase));
+            if (matchingCurrent != null)
+            {
+                _selectedModel = matchingCurrent;
+                OnPropertyChanged(nameof(SelectedModel));
+                InferenceSettings.NotifyModelChanged();
+            }
+            else
+            {
+                SelectedModel = ResolvePreferredModel(Models, _config.SelectedModelFileName);
+            }
         }
 
         UpdateDownloadableModelsStatus();
         OnPropertyChanged(nameof(HasNoModels));
+    }
+
+    internal static ModelInfo? ResolvePreferredModel(IEnumerable<ModelInfo> models, string? savedModelFileName)
+    {
+        var modelList = models as IList<ModelInfo> ?? models.ToList();
+        if (modelList.Count == 0)
+        {
+            return null;
+        }
+
+        if (!string.IsNullOrWhiteSpace(savedModelFileName))
+        {
+            var savedFileName = savedModelFileName.Trim();
+            var savedMatch = modelList.FirstOrDefault(m =>
+                string.Equals(m.FileName, savedFileName, StringComparison.OrdinalIgnoreCase));
+            if (savedMatch != null)
+            {
+                return savedMatch;
+            }
+        }
+
+        return modelList.FirstOrDefault(m => m.IsRecommended) ?? modelList[0];
+    }
+
+    internal static bool TryResolveSettingsTabIndex(object? parameter, out int tabIndex)
+    {
+        const int minTabIndex = (int)SettingsTab.OutputOptions;
+        const int maxTabIndex = (int)SettingsTab.ModelDownload;
+
+        switch (parameter)
+        {
+            case SettingsTab tab when Enum.IsDefined(tab):
+                tabIndex = (int)tab;
+                return true;
+            case int index when index >= minTabIndex && index <= maxTabIndex:
+                tabIndex = index;
+                return true;
+            case string raw when !string.IsNullOrWhiteSpace(raw):
+                var trimmed = raw.Trim();
+                if (int.TryParse(trimmed, out int parsedIndex) && parsedIndex >= minTabIndex && parsedIndex <= maxTabIndex)
+                {
+                    tabIndex = parsedIndex;
+                    return true;
+                }
+                if (Enum.TryParse<SettingsTab>(trimmed, ignoreCase: true, out var parsedTab) && Enum.IsDefined(parsedTab))
+                {
+                    tabIndex = (int)parsedTab;
+                    return true;
+                }
+                break;
+        }
+
+        tabIndex = (int)SettingsTab.OutputOptions;
+        return false;
     }
 
     private void UpdateDownloadableModelsStatus()
@@ -415,7 +552,7 @@ public class MainViewModel : INotifyPropertyChanged
         {
             if (SetField(ref _sourceText, value))
             {
-                bool currentIsDict = IsCurrentDictionary;
+                bool currentIsDict = _dictionaryModeState.UpdateSourceText(value);
                 if (_lastIsDictionary != currentIsDict)
                 {
                     _lastIsDictionary = currentIsDict;
@@ -429,7 +566,7 @@ public class MainViewModel : INotifyPropertyChanged
                 CommandManager.InvalidateRequerySuggested();
                 if (IsGrammarTab)
                 {
-                    ExecuteGrammarCheck();
+                    ExecuteGrammarCheck(immediatePolish: false, debounce: true);
                 }
                 else
                 {
@@ -598,8 +735,71 @@ public class MainViewModel : INotifyPropertyChanged
 
     public bool IsSettingsOpen
     {
-        get => _isSettingsOpen;
-        set => SetField(ref _isSettingsOpen, value);
+        get => Volatile.Read(ref _isSettingsOpen);
+        set
+        {
+            if (Volatile.Read(ref _isSettingsOpen) == value) return;
+            Volatile.Write(ref _isSettingsOpen, value);
+            OnPropertyChanged();
+            if (value)
+            {
+                RefreshLogsText();
+            }
+            else
+            {
+                CancelScheduledLogRefresh();
+            }
+        }
+    }
+
+    private void RefreshLogsText()
+    {
+        Interlocked.Exchange(ref _logsDirty, 0);
+        LogsText = string.Join(Environment.NewLine, _backendManager.RecentLogs);
+    }
+
+    private void CancelScheduledLogRefresh()
+    {
+        lock (_logTimerLock)
+        {
+            if (!_logTimerDisposed)
+            {
+                _logRefreshTimer.Change(Timeout.Infinite, Timeout.Infinite);
+            }
+        }
+        Interlocked.Exchange(ref _logFlushScheduled, 0);
+    }
+
+    private void OnLogRefreshTimerElapsed(object? state)
+    {
+        Interlocked.Exchange(ref _logFlushScheduled, 0);
+        if (!Volatile.Read(ref _isSettingsOpen) || Volatile.Read(ref _isShuttingDown))
+        {
+            return;
+        }
+        if (Volatile.Read(ref _logsDirty) == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            Application.Current?.Dispatcher?.InvokeAsync(() =>
+            {
+                if (!Volatile.Read(ref _isSettingsOpen) || Volatile.Read(ref _isShuttingDown))
+                {
+                    return;
+                }
+                RefreshLogsText();
+            });
+        }
+        catch { }
+    }
+
+    public int SelectedSettingsTabIndex
+    {
+        get => _selectedSettingsTabIndex;
+        set => SetField(ref _selectedSettingsTabIndex, value);
     }
 
     public bool IsHistoryOpen
@@ -710,6 +910,7 @@ public class MainViewModel : INotifyPropertyChanged
             {
                 _selectedTranslationMode = value;
                 _config.TranslationMode = value.Mode;
+                _dictionaryModeState.UpdateTranslationMode(value.Mode);
                 _config.Save();
                 OnPropertyChanged();
                 OnPropertyChanged(nameof(CurrentTranslationMode));
@@ -734,6 +935,7 @@ public class MainViewModel : INotifyPropertyChanged
             {
                 _config.TranslationMode = value;
                 _selectedTranslationMode = TranslationModeOptions.FirstOrDefault(o => o.Mode == value) ?? TranslationModeOptions[0];
+                _dictionaryModeState.UpdateTranslationMode(value);
                 _config.Save();
                 OnPropertyChanged();
                 OnPropertyChanged(nameof(SelectedTranslationMode));
@@ -793,18 +995,17 @@ public class MainViewModel : INotifyPropertyChanged
         {
             if (SetField(ref _customModelUrl, value))
             {
+                CustomDownloadError = string.Empty;
                 if (!string.IsNullOrWhiteSpace(value) && string.IsNullOrWhiteSpace(_customModelFileName))
                 {
-                    try
+                    if (Aria2DownloadManager.TryValidateDownloadUrl(value.Trim(), out Uri? uri, out _))
                     {
-                        var uri = new Uri(value.Trim());
-                        string fn = Path.GetFileName(uri.LocalPath);
-                        if (!string.IsNullOrEmpty(fn) && fn.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase))
+                        string fn = Path.GetFileName(uri!.LocalPath);
+                        if (Aria2DownloadManager.TryValidateFileName(fn, out _))
                         {
                             CustomModelFileName = fn;
                         }
                     }
-                    catch { }
                 }
                 CommandManager.InvalidateRequerySuggested();
             }
@@ -819,17 +1020,54 @@ public class MainViewModel : INotifyPropertyChanged
         {
             if (SetField(ref _customModelFileName, value))
             {
+                CustomDownloadError = string.Empty;
                 CommandManager.InvalidateRequerySuggested();
             }
         }
     }
 
-    public bool IsCurrentDictionary => CurrentTranslationMode switch
+    private string _customModelSha256 = string.Empty;
+    public string CustomModelSha256
     {
-        TranslationMode.Dictionary => true,
-        TranslationMode.Translate => false,
-        _ => HunyuanPromptEngine.IsDictionaryCandidate(SourceText)
-    };
+        get => _customModelSha256;
+        set
+        {
+            if (SetField(ref _customModelSha256, value))
+            {
+                CustomDownloadError = string.Empty;
+                OnPropertyChanged(nameof(ShowCustomSha256Warning));
+                OnPropertyChanged(nameof(CustomModelSha256Error));
+                OnPropertyChanged(nameof(HasCustomSha256Error));
+                CommandManager.InvalidateRequerySuggested();
+            }
+        }
+    }
+
+    public bool ShowCustomSha256Warning => string.IsNullOrWhiteSpace(_customModelSha256);
+
+    public string CustomModelSha256Error =>
+        !string.IsNullOrWhiteSpace(_customModelSha256) && !Aria2DownloadManager.TryNormalizeSha256(_customModelSha256, out _)
+            ? "⚠️ SHA-256 校验值格式无效，请输入 64 位十六进制字符串或留空。"
+            : string.Empty;
+
+    public bool HasCustomSha256Error => !string.IsNullOrEmpty(CustomModelSha256Error);
+
+    private string _customDownloadError = string.Empty;
+    public string CustomDownloadError
+    {
+        get => _customDownloadError;
+        set
+        {
+            if (SetField(ref _customDownloadError, value))
+            {
+                OnPropertyChanged(nameof(HasCustomDownloadError));
+            }
+        }
+    }
+
+    public bool HasCustomDownloadError => !string.IsNullOrWhiteSpace(_customDownloadError);
+
+    public bool IsCurrentDictionary => _dictionaryModeState.IsCurrentDictionary;
     public bool CanSwapContent => !IsCurrentDictionary;
     public string TargetCardTitle => IsCurrentDictionary ? "📖 混元词典解析" : "混元译文";
 
@@ -1084,7 +1322,7 @@ public class MainViewModel : INotifyPropertyChanged
         DownloadSpeedText = "正在初始化 aria2 连接...";
 
         string targetDir = BackendManager.ResolveModelDirectory(_config.ModelDirectory);
-        await _downloadManager.StartDownloadAsync(model.DownloadUrl, targetDir, model.FileName);
+        await _downloadManager.StartDownloadAsync(model.DownloadUrl, targetDir, model.FileName, model.ExpectedSha256);
     }
 
     public async Task StartCustomDownloadAsync()
@@ -1093,38 +1331,57 @@ public class MainViewModel : INotifyPropertyChanged
         string url = CustomModelUrl.Trim();
         string fileName = CustomModelFileName.Trim();
 
-        if (string.IsNullOrEmpty(fileName))
+        if (!Aria2DownloadManager.TryValidateDownloadUrl(url, out Uri? validatedUri, out string urlError))
         {
-            try
-            {
-                var uri = new Uri(url);
-                fileName = Path.GetFileName(uri.LocalPath);
-                if (string.IsNullOrEmpty(fileName) || !fileName.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase))
-                {
-                    fileName = "custom-model.gguf";
-                }
-            }
-            catch
-            {
-                fileName = "custom-model.gguf";
-            }
+            IsDownloading = false;
+            CustomDownloadError = $"❌ {urlError}";
+            DownloadSpeedText = CustomDownloadError;
+            return;
         }
 
-        if (!fileName.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase))
+        if (!Aria2DownloadManager.TryNormalizeSha256(CustomModelSha256, out string? expectedSha256))
+        {
+            IsDownloading = false;
+            CustomDownloadError = "❌ SHA-256 校验值格式无效，应为 64 位十六进制字符串。";
+            DownloadSpeedText = CustomDownloadError;
+            return;
+        }
+
+        if (string.IsNullOrEmpty(fileName))
+        {
+            string derivedFileName = Path.GetFileName(validatedUri!.LocalPath);
+            fileName = Aria2DownloadManager.TryValidateFileName(derivedFileName, out _)
+                ? derivedFileName
+                : "custom-model.gguf";
+        }
+        else if (!fileName.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase))
         {
             fileName += ".gguf";
         }
 
+        if (!Aria2DownloadManager.TryValidateFileName(fileName, out string fileNameError))
+        {
+            IsDownloading = false;
+            CustomDownloadError = $"❌ {fileNameError}";
+            DownloadSpeedText = CustomDownloadError;
+            return;
+        }
+
+        CustomDownloadError = string.Empty;
         CustomModelFileName = fileName;
 
         CurrentDownloadingModel = null;
         IsDownloading = true;
         DownloadProgressPercent = 0;
-        DownloadProgressText = $"准备下载自定义模型: {fileName}...";
-        DownloadSpeedText = "正在初始化 aria2 连接...";
+        DownloadProgressText = string.IsNullOrEmpty(expectedSha256)
+            ? $"准备下载自定义模型: {fileName} (未提供 SHA-256，将跳过校验)..."
+            : $"准备下载自定义模型: {fileName}...";
+        DownloadSpeedText = string.IsNullOrEmpty(expectedSha256)
+            ? "⚠️ 警告：未提供 SHA-256 校验值，请确保来源可信。正在初始化 aria2 连接..."
+            : "正在初始化 aria2 连接...";
 
         string targetDir = BackendManager.ResolveModelDirectory(_config.ModelDirectory);
-        await _downloadManager.StartDownloadAsync(url, targetDir, fileName);
+        await _downloadManager.StartDownloadAsync(validatedUri!.AbsoluteUri, targetDir, fileName, expectedSha256);
     }
 
     public async Task ExecuteTranslateAsync()
@@ -1140,20 +1397,17 @@ public class MainViewModel : INotifyPropertyChanged
         _translationCts = new CancellationTokenSource();
         var ct = _translationCts.Token;
 
-        bool isDict = CurrentTranslationMode switch
-        {
-            TranslationMode.Dictionary => true,
-            TranslationMode.Translate => false,
-            _ => HunyuanPromptEngine.IsDictionaryCandidate(currentSource)
-        };
+        bool isDict = IsCurrentDictionary;
 
         IsTranslating = true;
         TargetText = string.Empty;
         SpeedStats = isDict ? "📖 正在查词典中..." : "正在思考中...";
 
-        var sw = Stopwatch.StartNew();
-        int tokenCount = 0;
-        var resultBuilder = new StringBuilder();
+        var streamController = new StreamingFlushController(
+            isDict,
+            text => TargetText = text,
+            stats => SpeedStats = stats);
+        _activeStreamController = streamController;
 
         try
         {
@@ -1177,31 +1431,20 @@ public class MainViewModel : INotifyPropertyChanged
             {
                 if (ct.IsCancellationRequested || Interlocked.Read(ref _activeTranslationId) != sessionId)
                 {
+                    if (Interlocked.Read(ref _activeTranslationId) == sessionId)
+                    {
+                        streamController.FlushPendingOnCancel();
+                    }
                     return;
                 }
 
-                tokenCount++;
-                resultBuilder.Append(chunk);
-                TargetText = resultBuilder.ToString();
-
-                double elapsed = sw.Elapsed.TotalSeconds;
-                if (elapsed > 0.05)
-                {
-                    double speed = tokenCount / elapsed;
-                    string speedPrefix = isDict ? "📖 词典解析" : "⚡";
-                    SpeedStats = $"{speedPrefix} {speed:F1} 字/秒 · 耗时 {elapsed:F2}s";
-                }
+                streamController.AppendToken(chunk);
             }
 
             if (Interlocked.Read(ref _activeTranslationId) == sessionId)
             {
-                sw.Stop();
-                double totalSec = sw.Elapsed.TotalSeconds;
-                double finalSpeed = totalSec > 0 ? tokenCount / totalSec : 0;
-                string finishPrefix = isDict ? "📖 词典解析完成" : "⚡ 翻译完成";
-                SpeedStats = $"{finishPrefix} · {finalSpeed:F1} 字/秒 · 共 {tokenCount} 字 · 耗时 {totalSec:F2}s";
-
-                string finalText = resultBuilder.ToString().Trim();
+                string fullText = streamController.Complete();
+                string finalText = fullText.Trim();
                 if (!string.IsNullOrWhiteSpace(finalText) && !string.IsNullOrWhiteSpace(currentSource))
                 {
                     RecordHistory(currentSource, finalText, isDict, SelectedSourceLanguage.ChineseName, targetLang.ChineseName);
@@ -1212,6 +1455,7 @@ public class MainViewModel : INotifyPropertyChanged
         {
             if (Interlocked.Read(ref _activeTranslationId) == sessionId)
             {
+                streamController.FlushPendingOnCancel();
                 SpeedStats = "已停止翻译";
             }
         }
@@ -1227,6 +1471,7 @@ public class MainViewModel : INotifyPropertyChanged
         {
             if (Interlocked.Read(ref _activeTranslationId) == sessionId)
             {
+                Interlocked.CompareExchange(ref _activeStreamController, null, streamController);
                 IsTranslating = false;
             }
         }
@@ -1262,8 +1507,10 @@ public class MainViewModel : INotifyPropertyChanged
 
     public void StopTranslation()
     {
+        var controller = Interlocked.Exchange(ref _activeStreamController, null);
         Interlocked.Increment(ref _activeTranslationId);
         _translationCts?.Cancel();
+        controller?.FlushPendingOnCancel();
         IsTranslating = false;
         SpeedStats = "已停止翻译";
     }
@@ -1284,50 +1531,36 @@ public class MainViewModel : INotifyPropertyChanged
         }
 
         // 规则 B：凡是点了切换，不在选择自动，除非用户再选择自动。
-        // 解析当前源语言与目标语言的实际语种
-        string currentSourceCode = isSourceAuto
-            ? (string.IsNullOrWhiteSpace(SourceText) ? "zh" : LanguageDetector.DetectScript(SourceText))
-            : SelectedSourceLanguage.Code;
-
-        string currentTargetCode = isTargetSmart
-            ? LanguageDetector.ResolveSmartTarget(SelectedSourceLanguage, SourceText, SelectedTargetLanguage)
-            : SelectedTargetLanguage.Code;
-
-        // 如果二者解析出来代码相同（例如都是 zh），则目标转为 en
-        if (currentSourceCode == currentTargetCode)
-        {
-            currentTargetCode = currentSourceCode == "zh" ? "en" : "zh";
-        }
-
-        // 互换实际语种：新源语言 = 原目标语种，新目标语言 = 原源语言（两者均为固定语言）
-        var newSource = Languages.FirstOrDefault(l => !l.IsAutoDetect && l.Code == currentTargetCode)
-                     ?? Languages.FirstOrDefault(l => !l.IsAutoDetect && l.Code == "zh")
-                     ?? Languages[1];
-
-        var newTarget = TargetLanguages.FirstOrDefault(l => !l.IsSmartTarget && l.Code == currentSourceCode)
-                     ?? TargetLanguages.FirstOrDefault(l => !l.IsSmartTarget && l.Code == "en")
-                     ?? TargetLanguages[1];
-
-        SelectedSourceLanguage = newSource;
-        SelectedTargetLanguage = newTarget;
-
-        // 交换文本
-        if (!string.IsNullOrEmpty(TargetText))
-        {
-            string nextSource = TargetText;
-            TargetText = string.Empty;
-            SourceText = nextSource;
-        }
-        else if (!string.IsNullOrWhiteSpace(SourceText))
-        {
-            TriggerRealtimeTranslation();
-        }
+        SwapResolvedLanguages(isSourceAuto, isTargetSmart);
+        SwapTargetToSourceText();
     }
 
     public void SwapContent()
     {
         if (!CanSwapContent) return;
 
+        SwapLanguagesForContent();
+        SwapTargetToSourceText();
+    }
+
+    public void SelectionSwapTranslate(string selectedText)
+    {
+        if (string.IsNullOrWhiteSpace(selectedText)) return;
+        selectedText = selectedText.Trim();
+
+        SwapLanguagesForContent();
+
+        TargetText = string.Empty;
+        SourceText = selectedText;
+
+        if (!_config.RealtimeTranslation && BackendStatus == BackendStatus.Ready)
+        {
+            _ = ExecuteTranslateAsync();
+        }
+    }
+
+    private void SwapLanguagesForContent()
+    {
         bool isSourceAuto = SelectedSourceLanguage.IsAutoDetect;
         bool isTargetSmart = SelectedTargetLanguage.IsSmartTarget;
 
@@ -1335,8 +1568,10 @@ public class MainViewModel : INotifyPropertyChanged
         if (isSourceAuto && isTargetSmart)
         {
             // 规则1：如果均为自动智能的，不交换语言设定
+            return;
         }
-        else if (!isSourceAuto && !isTargetSmart)
+
+        if (!isSourceAuto && !isTargetSmart)
         {
             // 规则2：输入输出是固定语言的，输入输出语言设定也自动交换
             var oldSourceCode = SelectedSourceLanguage.Code;
@@ -1347,36 +1582,45 @@ public class MainViewModel : INotifyPropertyChanged
 
             if (newSource != null) SelectedSourceLanguage = newSource;
             if (newTarget != null) SelectedTargetLanguage = newTarget;
+            return;
         }
-        else
+
+        // 规则3：如果一个智能一个手动的，均切换为手动，且交换
+        SwapResolvedLanguages(isSourceAuto, isTargetSmart);
+    }
+
+    private void SwapResolvedLanguages(bool isSourceAuto, bool isTargetSmart)
+    {
+        // 解析当前源语言与目标语言的实际语种
+        string effectiveSourceCode = isSourceAuto
+            ? (string.IsNullOrWhiteSpace(SourceText) ? "zh" : LanguageDetector.DetectScript(SourceText))
+            : SelectedSourceLanguage.Code;
+
+        string effectiveTargetCode = isTargetSmart
+            ? LanguageDetector.ResolveSmartTarget(SelectedSourceLanguage, SourceText, SelectedTargetLanguage)
+            : SelectedTargetLanguage.Code;
+
+        // 如果二者解析出来代码相同（例如都是 zh），则目标转为 en
+        if (effectiveSourceCode == effectiveTargetCode)
         {
-            // 规则3：如果一个智能一个手动的，均切换为手动，且交换
-            string effectiveSourceCode = isSourceAuto
-                ? (string.IsNullOrWhiteSpace(SourceText) ? "zh" : LanguageDetector.DetectScript(SourceText))
-                : SelectedSourceLanguage.Code;
-
-            string effectiveTargetCode = isTargetSmart
-                ? LanguageDetector.ResolveSmartTarget(SelectedSourceLanguage, SourceText, SelectedTargetLanguage)
-                : SelectedTargetLanguage.Code;
-
-            if (effectiveSourceCode == effectiveTargetCode)
-            {
-                effectiveTargetCode = effectiveSourceCode == "zh" ? "en" : "zh";
-            }
-
-            var newSource = Languages.FirstOrDefault(l => !l.IsAutoDetect && l.Code == effectiveTargetCode)
-                         ?? Languages.FirstOrDefault(l => !l.IsAutoDetect && l.Code == "zh")
-                         ?? Languages[1];
-
-            var newTarget = TargetLanguages.FirstOrDefault(l => !l.IsSmartTarget && l.Code == effectiveSourceCode)
-                         ?? TargetLanguages.FirstOrDefault(l => !l.IsSmartTarget && l.Code == "en")
-                         ?? TargetLanguages[1];
-
-            SelectedSourceLanguage = newSource;
-            SelectedTargetLanguage = newTarget;
+            effectiveTargetCode = effectiveSourceCode == "zh" ? "en" : "zh";
         }
 
-        // 交互翻译内容互换：
+        // 互换实际语种：新源语言 = 原目标语种，新目标语言 = 原源语言（两者均为固定语言）
+        var newSource = Languages.FirstOrDefault(l => !l.IsAutoDetect && l.Code == effectiveTargetCode)
+                     ?? Languages.FirstOrDefault(l => !l.IsAutoDetect && l.Code == "zh")
+                     ?? Languages[1];
+
+        var newTarget = TargetLanguages.FirstOrDefault(l => !l.IsSmartTarget && l.Code == effectiveSourceCode)
+                     ?? TargetLanguages.FirstOrDefault(l => !l.IsSmartTarget && l.Code == "en")
+                     ?? TargetLanguages[1];
+
+        SelectedSourceLanguage = newSource;
+        SelectedTargetLanguage = newTarget;
+    }
+
+    private void SwapTargetToSourceText()
+    {
         if (!string.IsNullOrEmpty(TargetText))
         {
             string nextSource = TargetText;
@@ -1386,65 +1630,6 @@ public class MainViewModel : INotifyPropertyChanged
         else if (!string.IsNullOrWhiteSpace(SourceText))
         {
             TriggerRealtimeTranslation();
-        }
-    }
-
-    public void SelectionSwapTranslate(string selectedText)
-    {
-        if (string.IsNullOrWhiteSpace(selectedText)) return;
-        selectedText = selectedText.Trim();
-
-        bool isSourceAuto = SelectedSourceLanguage.IsAutoDetect;
-        bool isTargetSmart = SelectedTargetLanguage.IsSmartTarget;
-
-        if (isSourceAuto && isTargetSmart)
-        {
-            // 保持自动/智能模式，由引擎感知所选文本语种进行反向翻译
-        }
-        else if (!isSourceAuto && !isTargetSmart)
-        {
-            var oldSourceCode = SelectedSourceLanguage.Code;
-            var oldTargetCode = SelectedTargetLanguage.Code;
-
-            var newSource = Languages.FirstOrDefault(l => !l.IsAutoDetect && l.Code == oldTargetCode);
-            var newTarget = TargetLanguages.FirstOrDefault(l => !l.IsSmartTarget && l.Code == oldSourceCode);
-
-            if (newSource != null) SelectedSourceLanguage = newSource;
-            if (newTarget != null) SelectedTargetLanguage = newTarget;
-        }
-        else
-        {
-            string effectiveSourceCode = isSourceAuto
-                ? (string.IsNullOrWhiteSpace(SourceText) ? "zh" : LanguageDetector.DetectScript(SourceText))
-                : SelectedSourceLanguage.Code;
-
-            string effectiveTargetCode = isTargetSmart
-                ? LanguageDetector.ResolveSmartTarget(SelectedSourceLanguage, SourceText, SelectedTargetLanguage)
-                : SelectedTargetLanguage.Code;
-
-            if (effectiveSourceCode == effectiveTargetCode)
-            {
-                effectiveTargetCode = effectiveSourceCode == "zh" ? "en" : "zh";
-            }
-
-            var newSource = Languages.FirstOrDefault(l => !l.IsAutoDetect && l.Code == effectiveTargetCode)
-                         ?? Languages.FirstOrDefault(l => !l.IsAutoDetect && l.Code == "zh")
-                         ?? Languages[1];
-
-            var newTarget = TargetLanguages.FirstOrDefault(l => !l.IsSmartTarget && l.Code == effectiveSourceCode)
-                         ?? TargetLanguages.FirstOrDefault(l => !l.IsSmartTarget && l.Code == "en")
-                         ?? TargetLanguages[1];
-
-            SelectedSourceLanguage = newSource;
-            SelectedTargetLanguage = newTarget;
-        }
-
-        TargetText = string.Empty;
-        SourceText = selectedText;
-
-        if (!_config.RealtimeTranslation && BackendStatus == BackendStatus.Ready)
-        {
-            _ = ExecuteTranslateAsync();
         }
     }
 
@@ -1594,7 +1779,7 @@ public class MainViewModel : INotifyPropertyChanged
         return _config.Save() ? new(true, message) : new(true, "设置仅在本次运行生效，写入设置文件失败。", HasError: true);
     }
 
-    public void ExecuteGrammarCheck(bool immediatePolish = false)
+    public void ExecuteGrammarCheck(bool immediatePolish = false, bool debounce = false)
     {
         CancelGrammarPolish();
         GrammarPivotText = string.Empty;
@@ -1613,56 +1798,67 @@ public class MainViewModel : INotifyPropertyChanged
             return;
         }
 
-        if (!EnableGrammarCheck && !EnableIdiomaticPolish)
+        bool enableGrammar = EnableGrammarCheck;
+        bool enablePolish = EnableIdiomaticPolish;
+
+        if (!enableGrammar && !enablePolish)
         {
-            GrammarResult = GrammarCheckService.Analyze(original, false, false);
+            GrammarResult = new GrammarCheckResult
+            {
+                OriginalText = original,
+                CorrectedText = original,
+                GrammarEnabled = false,
+                PolishEnabled = false
+            };
             SelectedDiffHunk = null;
             IsStickyNoteOpen = false;
             GrammarStatusText = "请开启「语法纠错」或「地道润色」开关";
             return;
         }
 
-        // 若开启了「地道润色」且本地混元模型已就绪：
-        // 先即时展示本地语法规则检查结果（避免空白等待），后台联动本地混元回译进行深度润色；
-        // 若回译异常或返回为空，自动回退至完整本地规则结果
-        if (EnableIdiomaticPolish && BackendStatus == BackendStatus.Ready)
-        {
-            var grammarOnlyResult = GrammarCheckService.Analyze(original, EnableGrammarCheck, enablePolish: false);
-            var localFallbackResult = GrammarCheckService.Analyze(original, EnableGrammarCheck, enablePolish: true);
+        bool useModelPolish = enablePolish && BackendStatus == BackendStatus.Ready;
 
-            GrammarResult = grammarOnlyResult;
-            SelectedDiffHunk = grammarOnlyResult.Hunks.FirstOrDefault();
-            IsStickyNoteOpen = false;
-            IsGrammarPolishing = true;
-            GrammarStatusText = grammarOnlyResult.HasChanges
-                ? $"本地语法已发现 {grammarOnlyResult.Hunks.Count} 处问题 · 正在混元深度润色中..."
-                : "正在混元深度润色中...";
-            ScheduleHyMtBackTranslationPolish(original, grammarOnlyResult, localFallbackResult, immediatePolish);
-            return;
-        }
+        _grammarScheduler.Schedule(
+            original,
+            enableGrammar,
+            enablePolish,
+            useModelPolish,
+            debounce,
+            immediatePolish,
+            outcome =>
+            {
+                if (_isShuttingDown || !string.Equals(SourceText, outcome.OriginalText, StringComparison.Ordinal))
+                    return;
 
-        // 未开启地道润色，或混元模型尚未就绪时，走本地规则引擎
-        var sw = Stopwatch.StartNew();
-        var localResult = GrammarCheckService.Analyze(original, EnableGrammarCheck, EnableIdiomaticPolish);
-        sw.Stop();
+                GrammarResult = outcome.Result;
+                SelectedDiffHunk = outcome.Result.Hunks.FirstOrDefault();
+                IsStickyNoteOpen = false;
 
-        GrammarResult = localResult;
-        SelectedDiffHunk = localResult.Hunks.FirstOrDefault();
-        IsStickyNoteOpen = false;
-
-        if (EnableIdiomaticPolish && BackendStatus != BackendStatus.Ready)
-        {
-            GrammarStatusText = $"混元模型未就绪，已显示本地规则结果 ({sw.Elapsed.TotalMilliseconds:F1} ms)";
-        }
-        else
-        {
-            GrammarStatusText = $"本地语法规则检查完成 · 耗时 {sw.Elapsed.TotalMilliseconds:F1} ms";
-        }
+                // 若开启了「地道润色」且本地混元模型已就绪：
+                // 先即时展示本地语法规则检查结果（避免空白等待），后台联动本地混元回译进行深度润色；
+                // 若回译异常或返回为空，再按需在语法结果上叠加本地润色规则回退，避免重复扫描 GrammarRules
+                if (outcome.UseModelPolish && EnableIdiomaticPolish && BackendStatus == BackendStatus.Ready)
+                {
+                    IsGrammarPolishing = true;
+                    GrammarStatusText = outcome.Result.HasChanges
+                        ? $"本地语法已发现 {outcome.Result.Hunks.Count} 处问题 · 正在混元深度润色中..."
+                        : "正在混元深度润色中...";
+                    ScheduleHyMtBackTranslationPolish(outcome.OriginalText, outcome.Result, outcome.JobId, outcome.ImmediatePolish);
+                }
+                else if (EnableIdiomaticPolish && BackendStatus != BackendStatus.Ready)
+                {
+                    GrammarStatusText = $"混元模型未就绪，已显示本地规则结果 ({outcome.ElapsedMilliseconds:F1} ms)";
+                }
+                else
+                {
+                    GrammarStatusText = $"本地语法规则检查完成 · 耗时 {outcome.ElapsedMilliseconds:F1} ms";
+                }
+            });
     }
 
     private void CancelGrammarPolish()
     {
-        Interlocked.Increment(ref _activeGrammarJobId);
+        _grammarScheduler.Cancel();
         _grammarPolishCts?.Cancel();
         _grammarPolishCts = null;
         IsGrammarPolishing = false;
@@ -1671,10 +1867,13 @@ public class MainViewModel : INotifyPropertyChanged
     private void ScheduleHyMtBackTranslationPolish(
         string original,
         GrammarCheckResult grammarOnlyResult,
-        GrammarCheckResult localFallbackResult,
+        long jobId,
         bool immediate)
     {
-        long jobId = Interlocked.Increment(ref _activeGrammarJobId);
+        if (!_grammarScheduler.IsCurrentJob(jobId))
+            return;
+
+        _grammarPolishCts?.Cancel();
         var cts = new CancellationTokenSource();
         _grammarPolishCts = cts;
         var ct = cts.Token;
@@ -1687,14 +1886,14 @@ public class MainViewModel : INotifyPropertyChanged
                 {
                     await Task.Delay(650, ct);
                 }
-                if (ct.IsCancellationRequested || Interlocked.Read(ref _activeGrammarJobId) != jobId)
+                if (ct.IsCancellationRequested || !_grammarScheduler.IsCurrentJob(jobId))
                     return;
 
                 await Application.Current.Dispatcher.InvokeAsync(async () =>
                 {
-                    if (ct.IsCancellationRequested || Interlocked.Read(ref _activeGrammarJobId) != jobId)
+                    if (ct.IsCancellationRequested || !_grammarScheduler.IsCurrentJob(jobId))
                         return;
-                    await RunHyMtBackTranslationPolishAsync(original, grammarOnlyResult, localFallbackResult, jobId, ct);
+                    await RunHyMtBackTranslationPolishAsync(original, grammarOnlyResult, jobId, ct);
                 });
             }
             catch (OperationCanceledException) { }
@@ -1705,15 +1904,29 @@ public class MainViewModel : INotifyPropertyChanged
     private async Task RunHyMtBackTranslationPolishAsync(
         string original,
         GrammarCheckResult localResult,
-        GrammarCheckResult localFallbackResult,
         long jobId,
         CancellationToken ct)
     {
+        async Task ApplyLocalFallbackAsync(string? statusText)
+        {
+            try
+            {
+                var fallback = await Task.Run(() => GrammarCheckService.ApplyIdiomaticPolish(localResult, ct), ct);
+                if (ct.IsCancellationRequested || !_grammarScheduler.IsCurrentJob(jobId))
+                    return;
+                GrammarResult = fallback;
+                SelectedDiffHunk = fallback.Hunks.FirstOrDefault();
+                if (!string.IsNullOrEmpty(statusText))
+                    GrammarStatusText = statusText;
+            }
+            catch (OperationCanceledException) { }
+        }
+
         if (BackendStatus != BackendStatus.Ready)
         {
-            GrammarResult = localFallbackResult;
-            SelectedDiffHunk = localFallbackResult.Hunks.FirstOrDefault();
-            IsGrammarPolishing = false;
+            await ApplyLocalFallbackAsync(null);
+            if (_grammarScheduler.IsCurrentJob(jobId))
+                IsGrammarPolishing = false;
             return;
         }
 
@@ -1749,7 +1962,7 @@ public class MainViewModel : INotifyPropertyChanged
             var pivotSb = new StringBuilder();
             await foreach (var chunk in _translationService.TranslateStreamAsync(forwardPrompt, _config, ct, SelectedModel))
             {
-                if (ct.IsCancellationRequested || Interlocked.Read(ref _activeGrammarJobId) != jobId)
+                if (ct.IsCancellationRequested || !_grammarScheduler.IsCurrentJob(jobId))
                     return;
                 pivotSb.Append(chunk);
             }
@@ -1757,9 +1970,7 @@ public class MainViewModel : INotifyPropertyChanged
             string pivotText = pivotSb.ToString().Trim();
             if (string.IsNullOrWhiteSpace(pivotText))
             {
-                GrammarResult = localFallbackResult;
-                SelectedDiffHunk = localFallbackResult.Hunks.FirstOrDefault();
-                GrammarStatusText = "混元回译返回为空，已回退至本地规则结果";
+                await ApplyLocalFallbackAsync("混元回译返回为空，已回退至本地规则结果");
                 return;
             }
 
@@ -1776,12 +1987,12 @@ public class MainViewModel : INotifyPropertyChanged
             var backSb = new StringBuilder();
             await foreach (var chunk in _translationService.TranslateStreamAsync(backPrompt, _config, ct, SelectedModel))
             {
-                if (ct.IsCancellationRequested || Interlocked.Read(ref _activeGrammarJobId) != jobId)
+                if (ct.IsCancellationRequested || !_grammarScheduler.IsCurrentJob(jobId))
                     return;
                 backSb.Append(chunk);
             }
 
-            if (ct.IsCancellationRequested || Interlocked.Read(ref _activeGrammarJobId) != jobId)
+            if (ct.IsCancellationRequested || !_grammarScheduler.IsCurrentJob(jobId))
                 return;
 
             string backText = backSb.ToString().Trim();
@@ -1790,6 +2001,8 @@ public class MainViewModel : INotifyPropertyChanged
             if (!string.IsNullOrWhiteSpace(backText))
             {
                 var merged = GrammarCheckService.MergeWithBackTranslation(original, localResult, backText);
+                if (ct.IsCancellationRequested || !_grammarScheduler.IsCurrentJob(jobId))
+                    return;
                 GrammarResult = merged;
                 SelectedDiffHunk = merged.Hunks.FirstOrDefault();
                 GrammarStatusText = merged.HasChanges
@@ -1798,9 +2011,7 @@ public class MainViewModel : INotifyPropertyChanged
             }
             else
             {
-                GrammarResult = localFallbackResult;
-                SelectedDiffHunk = localFallbackResult.Hunks.FirstOrDefault();
-                GrammarStatusText = "混元回译结果为空，已回退至本地规则结果";
+                await ApplyLocalFallbackAsync("混元回译结果为空，已回退至本地规则结果");
             }
         }
         catch (OperationCanceledException)
@@ -1809,16 +2020,14 @@ public class MainViewModel : INotifyPropertyChanged
         }
         catch (Exception ex)
         {
-            if (Interlocked.Read(ref _activeGrammarJobId) == jobId)
+            if (_grammarScheduler.IsCurrentJob(jobId))
             {
-                GrammarResult = localFallbackResult;
-                SelectedDiffHunk = localFallbackResult.Hunks.FirstOrDefault();
-                GrammarStatusText = $"混元回译异常（已回退本地规则结果）：{ex.Message}";
+                await ApplyLocalFallbackAsync($"混元回译异常（已回退本地规则结果）：{ex.Message}");
             }
         }
         finally
         {
-            if (Interlocked.Read(ref _activeGrammarJobId) == jobId)
+            if (_grammarScheduler.IsCurrentJob(jobId))
             {
                 IsGrammarPolishing = false;
             }
@@ -1891,9 +2100,18 @@ public class MainViewModel : INotifyPropertyChanged
 
     public void Shutdown()
     {
-        _isShuttingDown = true;
+        Volatile.Write(ref _isShuttingDown, true);
+        lock (_logTimerLock)
+        {
+            if (!_logTimerDisposed)
+            {
+                _logTimerDisposed = true;
+                _logRefreshTimer.Dispose();
+            }
+        }
         _realtimeDebounceCts?.Cancel();
         _translationCts?.Cancel();
+        _grammarScheduler.Dispose();
         _grammarPolishCts?.Cancel();
         _downloadManager.Cancel();
         _backendManager.Dispose();
