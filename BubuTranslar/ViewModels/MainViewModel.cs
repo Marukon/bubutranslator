@@ -67,8 +67,8 @@ public class MainViewModel : INotifyPropertyChanged
     private string _grammarStatusText = "纯本地离线运行 · 支持语法纠错与地道润色";
     private bool _isGrammarPolishing;
     private string _grammarPivotText = string.Empty;
+    private readonly GrammarCheckScheduler _grammarScheduler;
     private CancellationTokenSource? _grammarPolishCts;
-    private long _activeGrammarJobId;
 
     // 下载相关状态
     private DownloadableModelOption? _currentDownloadingModel;
@@ -84,6 +84,18 @@ public class MainViewModel : INotifyPropertyChanged
 
     public MainViewModel()
     {
+        _grammarScheduler = new GrammarCheckScheduler(action =>
+        {
+            var dispatcher = Application.Current?.Dispatcher;
+            if (dispatcher != null)
+            {
+                _ = dispatcher.InvokeAsync(action);
+            }
+            else
+            {
+                action();
+            }
+        });
         _config = TranslationConfig.Load();
         HardwareInfo = HardwareService.DetectHardware();
         InferenceSettings = new InferenceSettingsViewModel(_config, HardwareInfo.RecommendedThreads,
@@ -429,7 +441,7 @@ public class MainViewModel : INotifyPropertyChanged
                 CommandManager.InvalidateRequerySuggested();
                 if (IsGrammarTab)
                 {
-                    ExecuteGrammarCheck();
+                    ExecuteGrammarCheck(immediatePolish: false, debounce: true);
                 }
                 else
                 {
@@ -1594,7 +1606,7 @@ public class MainViewModel : INotifyPropertyChanged
         return _config.Save() ? new(true, message) : new(true, "设置仅在本次运行生效，写入设置文件失败。", HasError: true);
     }
 
-    public void ExecuteGrammarCheck(bool immediatePolish = false)
+    public void ExecuteGrammarCheck(bool immediatePolish = false, bool debounce = false)
     {
         CancelGrammarPolish();
         GrammarPivotText = string.Empty;
@@ -1613,56 +1625,67 @@ public class MainViewModel : INotifyPropertyChanged
             return;
         }
 
-        if (!EnableGrammarCheck && !EnableIdiomaticPolish)
+        bool enableGrammar = EnableGrammarCheck;
+        bool enablePolish = EnableIdiomaticPolish;
+
+        if (!enableGrammar && !enablePolish)
         {
-            GrammarResult = GrammarCheckService.Analyze(original, false, false);
+            GrammarResult = new GrammarCheckResult
+            {
+                OriginalText = original,
+                CorrectedText = original,
+                GrammarEnabled = false,
+                PolishEnabled = false
+            };
             SelectedDiffHunk = null;
             IsStickyNoteOpen = false;
             GrammarStatusText = "请开启「语法纠错」或「地道润色」开关";
             return;
         }
 
-        // 若开启了「地道润色」且本地混元模型已就绪：
-        // 先即时展示本地语法规则检查结果（避免空白等待），后台联动本地混元回译进行深度润色；
-        // 若回译异常或返回为空，自动回退至完整本地规则结果
-        if (EnableIdiomaticPolish && BackendStatus == BackendStatus.Ready)
-        {
-            var grammarOnlyResult = GrammarCheckService.Analyze(original, EnableGrammarCheck, enablePolish: false);
-            var localFallbackResult = GrammarCheckService.Analyze(original, EnableGrammarCheck, enablePolish: true);
+        bool useModelPolish = enablePolish && BackendStatus == BackendStatus.Ready;
 
-            GrammarResult = grammarOnlyResult;
-            SelectedDiffHunk = grammarOnlyResult.Hunks.FirstOrDefault();
-            IsStickyNoteOpen = false;
-            IsGrammarPolishing = true;
-            GrammarStatusText = grammarOnlyResult.HasChanges
-                ? $"本地语法已发现 {grammarOnlyResult.Hunks.Count} 处问题 · 正在混元深度润色中..."
-                : "正在混元深度润色中...";
-            ScheduleHyMtBackTranslationPolish(original, grammarOnlyResult, localFallbackResult, immediatePolish);
-            return;
-        }
+        _grammarScheduler.Schedule(
+            original,
+            enableGrammar,
+            enablePolish,
+            useModelPolish,
+            debounce,
+            immediatePolish,
+            outcome =>
+            {
+                if (_isShuttingDown || !string.Equals(SourceText, outcome.OriginalText, StringComparison.Ordinal))
+                    return;
 
-        // 未开启地道润色，或混元模型尚未就绪时，走本地规则引擎
-        var sw = Stopwatch.StartNew();
-        var localResult = GrammarCheckService.Analyze(original, EnableGrammarCheck, EnableIdiomaticPolish);
-        sw.Stop();
+                GrammarResult = outcome.Result;
+                SelectedDiffHunk = outcome.Result.Hunks.FirstOrDefault();
+                IsStickyNoteOpen = false;
 
-        GrammarResult = localResult;
-        SelectedDiffHunk = localResult.Hunks.FirstOrDefault();
-        IsStickyNoteOpen = false;
-
-        if (EnableIdiomaticPolish && BackendStatus != BackendStatus.Ready)
-        {
-            GrammarStatusText = $"混元模型未就绪，已显示本地规则结果 ({sw.Elapsed.TotalMilliseconds:F1} ms)";
-        }
-        else
-        {
-            GrammarStatusText = $"本地语法规则检查完成 · 耗时 {sw.Elapsed.TotalMilliseconds:F1} ms";
-        }
+                // 若开启了「地道润色」且本地混元模型已就绪：
+                // 先即时展示本地语法规则检查结果（避免空白等待），后台联动本地混元回译进行深度润色；
+                // 若回译异常或返回为空，再按需在语法结果上叠加本地润色规则回退，避免重复扫描 GrammarRules
+                if (outcome.UseModelPolish && EnableIdiomaticPolish && BackendStatus == BackendStatus.Ready)
+                {
+                    IsGrammarPolishing = true;
+                    GrammarStatusText = outcome.Result.HasChanges
+                        ? $"本地语法已发现 {outcome.Result.Hunks.Count} 处问题 · 正在混元深度润色中..."
+                        : "正在混元深度润色中...";
+                    ScheduleHyMtBackTranslationPolish(outcome.OriginalText, outcome.Result, outcome.JobId, outcome.ImmediatePolish);
+                }
+                else if (EnableIdiomaticPolish && BackendStatus != BackendStatus.Ready)
+                {
+                    GrammarStatusText = $"混元模型未就绪，已显示本地规则结果 ({outcome.ElapsedMilliseconds:F1} ms)";
+                }
+                else
+                {
+                    GrammarStatusText = $"本地语法规则检查完成 · 耗时 {outcome.ElapsedMilliseconds:F1} ms";
+                }
+            });
     }
 
     private void CancelGrammarPolish()
     {
-        Interlocked.Increment(ref _activeGrammarJobId);
+        _grammarScheduler.Cancel();
         _grammarPolishCts?.Cancel();
         _grammarPolishCts = null;
         IsGrammarPolishing = false;
@@ -1671,10 +1694,13 @@ public class MainViewModel : INotifyPropertyChanged
     private void ScheduleHyMtBackTranslationPolish(
         string original,
         GrammarCheckResult grammarOnlyResult,
-        GrammarCheckResult localFallbackResult,
+        long jobId,
         bool immediate)
     {
-        long jobId = Interlocked.Increment(ref _activeGrammarJobId);
+        if (!_grammarScheduler.IsCurrentJob(jobId))
+            return;
+
+        _grammarPolishCts?.Cancel();
         var cts = new CancellationTokenSource();
         _grammarPolishCts = cts;
         var ct = cts.Token;
@@ -1687,14 +1713,14 @@ public class MainViewModel : INotifyPropertyChanged
                 {
                     await Task.Delay(650, ct);
                 }
-                if (ct.IsCancellationRequested || Interlocked.Read(ref _activeGrammarJobId) != jobId)
+                if (ct.IsCancellationRequested || !_grammarScheduler.IsCurrentJob(jobId))
                     return;
 
                 await Application.Current.Dispatcher.InvokeAsync(async () =>
                 {
-                    if (ct.IsCancellationRequested || Interlocked.Read(ref _activeGrammarJobId) != jobId)
+                    if (ct.IsCancellationRequested || !_grammarScheduler.IsCurrentJob(jobId))
                         return;
-                    await RunHyMtBackTranslationPolishAsync(original, grammarOnlyResult, localFallbackResult, jobId, ct);
+                    await RunHyMtBackTranslationPolishAsync(original, grammarOnlyResult, jobId, ct);
                 });
             }
             catch (OperationCanceledException) { }
@@ -1705,15 +1731,29 @@ public class MainViewModel : INotifyPropertyChanged
     private async Task RunHyMtBackTranslationPolishAsync(
         string original,
         GrammarCheckResult localResult,
-        GrammarCheckResult localFallbackResult,
         long jobId,
         CancellationToken ct)
     {
+        async Task ApplyLocalFallbackAsync(string? statusText)
+        {
+            try
+            {
+                var fallback = await Task.Run(() => GrammarCheckService.ApplyIdiomaticPolish(localResult, ct), ct);
+                if (ct.IsCancellationRequested || !_grammarScheduler.IsCurrentJob(jobId))
+                    return;
+                GrammarResult = fallback;
+                SelectedDiffHunk = fallback.Hunks.FirstOrDefault();
+                if (!string.IsNullOrEmpty(statusText))
+                    GrammarStatusText = statusText;
+            }
+            catch (OperationCanceledException) { }
+        }
+
         if (BackendStatus != BackendStatus.Ready)
         {
-            GrammarResult = localFallbackResult;
-            SelectedDiffHunk = localFallbackResult.Hunks.FirstOrDefault();
-            IsGrammarPolishing = false;
+            await ApplyLocalFallbackAsync(null);
+            if (_grammarScheduler.IsCurrentJob(jobId))
+                IsGrammarPolishing = false;
             return;
         }
 
@@ -1749,7 +1789,7 @@ public class MainViewModel : INotifyPropertyChanged
             var pivotSb = new StringBuilder();
             await foreach (var chunk in _translationService.TranslateStreamAsync(forwardPrompt, _config, ct, SelectedModel))
             {
-                if (ct.IsCancellationRequested || Interlocked.Read(ref _activeGrammarJobId) != jobId)
+                if (ct.IsCancellationRequested || !_grammarScheduler.IsCurrentJob(jobId))
                     return;
                 pivotSb.Append(chunk);
             }
@@ -1757,9 +1797,7 @@ public class MainViewModel : INotifyPropertyChanged
             string pivotText = pivotSb.ToString().Trim();
             if (string.IsNullOrWhiteSpace(pivotText))
             {
-                GrammarResult = localFallbackResult;
-                SelectedDiffHunk = localFallbackResult.Hunks.FirstOrDefault();
-                GrammarStatusText = "混元回译返回为空，已回退至本地规则结果";
+                await ApplyLocalFallbackAsync("混元回译返回为空，已回退至本地规则结果");
                 return;
             }
 
@@ -1776,12 +1814,12 @@ public class MainViewModel : INotifyPropertyChanged
             var backSb = new StringBuilder();
             await foreach (var chunk in _translationService.TranslateStreamAsync(backPrompt, _config, ct, SelectedModel))
             {
-                if (ct.IsCancellationRequested || Interlocked.Read(ref _activeGrammarJobId) != jobId)
+                if (ct.IsCancellationRequested || !_grammarScheduler.IsCurrentJob(jobId))
                     return;
                 backSb.Append(chunk);
             }
 
-            if (ct.IsCancellationRequested || Interlocked.Read(ref _activeGrammarJobId) != jobId)
+            if (ct.IsCancellationRequested || !_grammarScheduler.IsCurrentJob(jobId))
                 return;
 
             string backText = backSb.ToString().Trim();
@@ -1790,6 +1828,8 @@ public class MainViewModel : INotifyPropertyChanged
             if (!string.IsNullOrWhiteSpace(backText))
             {
                 var merged = GrammarCheckService.MergeWithBackTranslation(original, localResult, backText);
+                if (ct.IsCancellationRequested || !_grammarScheduler.IsCurrentJob(jobId))
+                    return;
                 GrammarResult = merged;
                 SelectedDiffHunk = merged.Hunks.FirstOrDefault();
                 GrammarStatusText = merged.HasChanges
@@ -1798,9 +1838,7 @@ public class MainViewModel : INotifyPropertyChanged
             }
             else
             {
-                GrammarResult = localFallbackResult;
-                SelectedDiffHunk = localFallbackResult.Hunks.FirstOrDefault();
-                GrammarStatusText = "混元回译结果为空，已回退至本地规则结果";
+                await ApplyLocalFallbackAsync("混元回译结果为空，已回退至本地规则结果");
             }
         }
         catch (OperationCanceledException)
@@ -1809,16 +1847,14 @@ public class MainViewModel : INotifyPropertyChanged
         }
         catch (Exception ex)
         {
-            if (Interlocked.Read(ref _activeGrammarJobId) == jobId)
+            if (_grammarScheduler.IsCurrentJob(jobId))
             {
-                GrammarResult = localFallbackResult;
-                SelectedDiffHunk = localFallbackResult.Hunks.FirstOrDefault();
-                GrammarStatusText = $"混元回译异常（已回退本地规则结果）：{ex.Message}";
+                await ApplyLocalFallbackAsync($"混元回译异常（已回退本地规则结果）：{ex.Message}");
             }
         }
         finally
         {
-            if (Interlocked.Read(ref _activeGrammarJobId) == jobId)
+            if (_grammarScheduler.IsCurrentJob(jobId))
             {
                 IsGrammarPolishing = false;
             }
@@ -1894,6 +1930,7 @@ public class MainViewModel : INotifyPropertyChanged
         _isShuttingDown = true;
         _realtimeDebounceCts?.Cancel();
         _translationCts?.Cancel();
+        _grammarScheduler.Dispose();
         _grammarPolishCts?.Cancel();
         _downloadManager.Cancel();
         _backendManager.Dispose();
