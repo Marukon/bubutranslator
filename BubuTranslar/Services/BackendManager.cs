@@ -6,9 +6,11 @@ using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.RegularExpressions;
 using System.Text.Json;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 using BubuTranslar.Models;
 
@@ -34,9 +36,18 @@ public class BackendManager : IDisposable
     private Process? _serverProcess;
     private readonly VulkanDeviceDiscovery _vulkan = new();
     private readonly HttpClient _httpClient = new() { Timeout = TimeSpan.FromSeconds(2) };
-    private readonly List<string> _recentLogs = [];
+    private readonly string[] _recentLogs = new string[MaxLogs];
+    private int _logHead;
+    private int _logCount;
     private readonly object _logLock = new();
     private const int MaxLogs = 500;
+    private const int FileLogChannelCapacity = 8192;
+    private const int FileLogFlushBatchSize = 256;
+    private static readonly Regex OffloadedLayersRegex = new(@"\boffloaded (\d+)/\d+ layers to GPU\b", RegexOptions.Compiled);
+    private readonly object _fileLogLock = new();
+    private volatile bool _enableLogging;
+    private Channel<string>? _fileLogChannel;
+    private Task? _fileLogTask;
     private IntPtr _jobHandle = IntPtr.Zero;
 
     public IReadOnlyList<string> RecentLogs
@@ -45,13 +56,36 @@ public class BackendManager : IDisposable
         {
             lock (_logLock)
             {
-                return [.. _recentLogs];
+                if (_logCount == 0) return [];
+                var snapshot = new string[_logCount];
+                int firstPart = Math.Min(_logCount, MaxLogs - _logHead);
+                Array.Copy(_recentLogs, _logHead, snapshot, 0, firstPart);
+                int secondPart = _logCount - firstPart;
+                if (secondPart > 0)
+                {
+                    Array.Copy(_recentLogs, 0, snapshot, firstPart, secondPart);
+                }
+                return snapshot;
             }
         }
     }
 
     private volatile bool _isDisposed = false;
-    public bool EnableLogging { get; set; } = false;
+    public bool EnableLogging
+    {
+        get => _enableLogging;
+        set
+        {
+            if (value)
+            {
+                StartFileLogger();
+            }
+            else
+            {
+                StopFileLogger();
+            }
+        }
+    }
     public string ActiveBackendKernel { get; private set; } = string.Empty;
     public string ActiveEngine { get; private set; } = string.Empty;
     public int ActiveGpuLayers { get; private set; }
@@ -564,9 +598,9 @@ public class BackendManager : IDisposable
         {
             AddLog(line);
             DetectKernelFromLog(line);
-            if (offloaded != null)
+            if (offloaded != null && !offloaded.Task.IsCompleted)
             {
-                var match = Regex.Match(line, @"\boffloaded (\d+)/\d+ layers to GPU\b");
+                var match = OffloadedLayersRegex.Match(line);
                 if (match.Success && int.TryParse(match.Groups[1].Value, out int count))
                     offloaded.TrySetResult(count);
             }
@@ -779,27 +813,24 @@ public class BackendManager : IDisposable
         try
         {
             string formatted = $"[{DateTime.Now:HH:mm:ss}] {line}";
-            if (_logLock != null && _recentLogs != null)
+            lock (_logLock)
             {
-                lock (_logLock)
+                if (_logCount < MaxLogs)
                 {
-                    if (_recentLogs.Count >= MaxLogs)
-                    {
-                        _recentLogs.RemoveAt(0);
-                    }
-                    _recentLogs.Add(formatted);
+                    int writeIndex = (_logHead + _logCount) % MaxLogs;
+                    _recentLogs[writeIndex] = formatted;
+                    _logCount++;
+                }
+                else
+                {
+                    _recentLogs[_logHead] = formatted;
+                    _logHead = (_logHead + 1) % MaxLogs;
                 }
             }
 
-            if (EnableLogging)
+            if (_enableLogging)
             {
-                try
-                {
-                    string baseDir = AppDomain.CurrentDomain.BaseDirectory ?? AppContext.BaseDirectory;
-                    string logPath = Path.Combine(baseDir, "backend.log");
-                    File.AppendAllText(logPath, formatted + Environment.NewLine);
-                }
-                catch { }
+                _fileLogChannel?.Writer.TryWrite(formatted);
             }
 
             if (!_isDisposed)
@@ -808,6 +839,102 @@ public class BackendManager : IDisposable
             }
         }
         catch { }
+    }
+
+    private void StartFileLogger()
+    {
+        lock (_fileLogLock)
+        {
+            if (_isDisposed || _enableLogging) return;
+            var channel = Channel.CreateBounded<string>(new BoundedChannelOptions(FileLogChannelCapacity)
+            {
+                SingleReader = true,
+                SingleWriter = false,
+                FullMode = BoundedChannelFullMode.DropOldest
+            });
+            _fileLogChannel = channel;
+            _fileLogTask = Task.Run(() => RunFileLogWriterAsync(channel.Reader));
+            _enableLogging = true;
+        }
+    }
+
+    private void StopFileLogger()
+    {
+        Channel<string>? channel;
+        Task? writerTask;
+        lock (_fileLogLock)
+        {
+            _enableLogging = false;
+            channel = _fileLogChannel;
+            writerTask = _fileLogTask;
+            _fileLogChannel = null;
+            _fileLogTask = null;
+        }
+
+        channel?.Writer.TryComplete();
+        if (writerTask != null)
+        {
+            try
+            {
+                writerTask.Wait(TimeSpan.FromSeconds(5));
+            }
+            catch { }
+        }
+    }
+
+    private static async Task RunFileLogWriterAsync(ChannelReader<string> reader)
+    {
+        StreamWriter? writer = null;
+        try
+        {
+            string baseDir = AppDomain.CurrentDomain.BaseDirectory ?? AppContext.BaseDirectory;
+            string logPath = Path.Combine(baseDir, "backend.log");
+
+            while (await reader.WaitToReadAsync().ConfigureAwait(false))
+            {
+                if (writer == null)
+                {
+                    var stream = new FileStream(
+                        logPath,
+                        FileMode.Append,
+                        FileAccess.Write,
+                        FileShare.ReadWrite,
+                        bufferSize: 16384,
+                        useAsync: true);
+                    writer = new StreamWriter(stream, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), bufferSize: 16384);
+                }
+
+                int batchCount = 0;
+                while (reader.TryRead(out string? entry))
+                {
+                    await writer.WriteLineAsync(entry).ConfigureAwait(false);
+                    batchCount++;
+                    if (batchCount >= FileLogFlushBatchSize)
+                    {
+                        await writer.FlushAsync().ConfigureAwait(false);
+                        batchCount = 0;
+                    }
+                }
+
+                if (batchCount > 0)
+                {
+                    await writer.FlushAsync().ConfigureAwait(false);
+                }
+            }
+        }
+        catch { }
+        finally
+        {
+            if (writer != null)
+            {
+                try
+                {
+                    await writer.FlushAsync().ConfigureAwait(false);
+                    await writer.DisposeAsync().ConfigureAwait(false);
+                }
+                catch { }
+            }
+        }
     }
 
     private void DetectKernelFromLog(string data)
@@ -851,6 +978,7 @@ public class BackendManager : IDisposable
         _startCts?.Cancel();
         _startCts?.Dispose();
         StopBackend(silent: true);
+        StopFileLogger();
         try { _httpClient.Dispose(); } catch { }
         if (_jobHandle != IntPtr.Zero)
         {

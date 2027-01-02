@@ -12,19 +12,57 @@ namespace BubuTranslar.Services;
 /// </summary>
 public static class TextDiffService
 {
-    private static readonly Regex TokenRegex = new(
-        @"[\u4E00-\u9FFF]|[A-Za-z0-9]+(?:'[A-Za-z0-9]+)?|\s+|[^\sA-Za-z0-9\u4E00-\u9FFF]",
-        RegexOptions.Compiled);
+    private static bool IsAsciiAlphaNum(char c) =>
+        (uint)(c - 'a') <= 'z' - 'a' ||
+        (uint)(c - 'A') <= 'Z' - 'A' ||
+        (uint)(c - '0') <= '9' - '0';
 
     public static List<string> Tokenize(string text)
     {
-        var tokens = new List<string>();
-        if (string.IsNullOrEmpty(text)) return tokens;
+        if (string.IsNullOrEmpty(text)) return [];
 
-        foreach (Match m in TokenRegex.Matches(text))
+        var tokens = new List<string>(Math.Max(16, text.Length / 4));
+        ReadOnlySpan<char> span = text.AsSpan();
+        int len = span.Length;
+        int i = 0;
+
+        while (i < len)
         {
-            tokens.Add(m.Value);
+            char c = span[i];
+            if (c >= '\u4E00' && c <= '\u9FFF')
+            {
+                tokens.Add(text.Substring(i, 1));
+                i++;
+            }
+            else if (IsAsciiAlphaNum(c))
+            {
+                int start = i;
+                i++;
+                while (i < len && IsAsciiAlphaNum(span[i]))
+                    i++;
+                if (i + 1 < len && span[i] == '\'' && IsAsciiAlphaNum(span[i + 1]))
+                {
+                    i += 2;
+                    while (i < len && IsAsciiAlphaNum(span[i]))
+                        i++;
+                }
+                tokens.Add(text.Substring(start, i - start));
+            }
+            else if (char.IsWhiteSpace(c))
+            {
+                int start = i;
+                i++;
+                while (i < len && char.IsWhiteSpace(span[i]))
+                    i++;
+                tokens.Add(text.Substring(start, i - start));
+            }
+            else
+            {
+                tokens.Add(text.Substring(i, 1));
+                i++;
+            }
         }
+
         return tokens;
     }
 
@@ -175,6 +213,19 @@ public static class TextDiffService
         return merged;
     }
 
+    private sealed class PairIgnoreCaseComparer : IEqualityComparer<(string Orig, string Rev)>
+    {
+        public static readonly PairIgnoreCaseComparer Instance = new();
+        public bool Equals((string Orig, string Rev) x, (string Orig, string Rev) y) =>
+            string.Equals(x.Orig, y.Orig, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(x.Rev, y.Rev, StringComparison.OrdinalIgnoreCase);
+
+        public int GetHashCode((string Orig, string Rev) obj) =>
+            HashCode.Combine(
+                StringComparer.OrdinalIgnoreCase.GetHashCode(obj.Orig),
+                StringComparer.OrdinalIgnoreCase.GetHashCode(obj.Rev));
+    }
+
     /// <summary>
     /// 从 Diff 序列提取可点击的修改块 (extractDiffHunks)，并为其绑定规则原因或语言学归因解释
     /// </summary>
@@ -184,7 +235,23 @@ public static class TextDiffService
     {
         var indexed = new List<DiffToken>(rawTokens.Count);
         var hunks = new List<DiffHunk>();
-        var usedIssueIndices = new HashSet<int>();
+        int issueCount = knownIssues.Count;
+        var usedIssueIndices = new bool[issueCount];
+        var trimmedIssues = new (string Orig, string Rev)[issueCount];
+        var exactLookup = new Dictionary<(string Orig, string Rev), Queue<int>>(issueCount, PairIgnoreCaseComparer.Instance);
+
+        for (int idx = 0; idx < issueCount; idx++)
+        {
+            var issue = knownIssues[idx];
+            var pair = (issue.Original.Trim(), issue.Replacement.Trim());
+            trimmedIssues[idx] = pair;
+            if (!exactLookup.TryGetValue(pair, out var queue))
+            {
+                queue = new Queue<int>(2);
+                exactLookup[pair] = queue;
+            }
+            queue.Enqueue(idx);
+        }
 
         int i = 0;
         while (i < rawTokens.Count)
@@ -227,7 +294,7 @@ public static class TextDiffService
             int hunkIndex = hunks.Count;
 
             // 先尝试匹配已知规则记录
-            GrammarIssue? matched = FindBestMatchingIssue(origText, revText, knownIssues, usedIssueIndices);
+            GrammarIssue? matched = FindBestMatchingIssue(origText, revText, knownIssues, trimmedIssues, exactLookup, usedIssueIndices);
             DiffHunk hunk;
 
             if (matched != null)
@@ -276,28 +343,29 @@ public static class TextDiffService
         string origText,
         string revText,
         IReadOnlyList<GrammarIssue> knownIssues,
-        HashSet<int> usedIndices)
+        (string Orig, string Rev)[] trimmedIssues,
+        Dictionary<(string Orig, string Rev), Queue<int>> exactLookup,
+        bool[] usedIndices)
     {
-        // 1. 精确匹配原文与替换词
-        for (int idx = 0; idx < knownIssues.Count; idx++)
+        // 1. 精确匹配原文与替换词 (O(1) 哈希查找)
+        if (exactLookup.TryGetValue((origText, revText), out var queue))
         {
-            if (usedIndices.Contains(idx)) continue;
-            var issue = knownIssues[idx];
-            if (string.Equals(issue.Original.Trim(), origText, StringComparison.OrdinalIgnoreCase) &&
-                string.Equals(issue.Replacement.Trim(), revText, StringComparison.OrdinalIgnoreCase))
+            while (queue.Count > 0)
             {
-                usedIndices.Add(idx);
-                return issue;
+                int idx = queue.Dequeue();
+                if (!usedIndices[idx])
+                {
+                    usedIndices[idx] = true;
+                    return knownIssues[idx];
+                }
             }
         }
 
         // 2. 包含匹配（当 LCS 将短语拆分或合并时）
-        for (int idx = 0; idx < knownIssues.Count; idx++)
+        for (int idx = 0; idx < trimmedIssues.Length; idx++)
         {
-            if (usedIndices.Contains(idx)) continue;
-            var issue = knownIssues[idx];
-            string io = issue.Original.Trim();
-            string ir = issue.Replacement.Trim();
+            if (usedIndices[idx]) continue;
+            var (io, ir) = trimmedIssues[idx];
 
             bool origHit = !string.IsNullOrEmpty(origText) && !string.IsNullOrEmpty(io) &&
                            (io.Contains(origText, StringComparison.OrdinalIgnoreCase) ||
@@ -308,8 +376,8 @@ public static class TextDiffService
 
             if (origHit && revHit)
             {
-                usedIndices.Add(idx);
-                return issue;
+                usedIndices[idx] = true;
+                return knownIssues[idx];
             }
         }
 

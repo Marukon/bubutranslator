@@ -2,14 +2,14 @@
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
-             FontFamily="{StaticResource AppFont}" FontSize="13" Foreground="#1E293B">
+             FontFamily="{StaticResource AppFont}" FontSize="13" Foreground="{DynamicResource TextPrimaryBrush}">
     <UserControl.Resources>
         <Style x:Key="Hint" TargetType="TextBlock">
-            <Setter Property="Foreground" Value="#526277"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}"/>
             <Setter Property="TextWrapping" Value="Wrap"/>
         </Style>
         <Style x:Key="FieldLabel" TargetType="Label">
-            <Setter Property="Foreground" Value="#1E293B"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
             <Setter Property="FontWeight" Value="SemiBold"/>
             <Setter Property="Padding" Value="0"/>
             <Setter Property="Margin" Value="0,0,0,6"/>
@@ -54,7 +54,7 @@
                     <TextBlock Text="{Binding EngineHint}" Style="{StaticResource Hint}" Margin="0,6,0,0"/>
                 </StackPanel>
 
-                <Border Background="{StaticResource SurfaceCardBrush}" BorderBrush="{StaticResource BorderLightBrush}"
+                <Border Background="{DynamicResource SurfaceCardBrush}" BorderBrush="{DynamicResource BorderLightBrush}"
                         BorderThickness="1" CornerRadius="8" Padding="14" DataContext="{Binding InferenceSettings}">
                     <StackPanel>
                         <DockPanel LastChildFill="True" Margin="0,0,0,12">
@@ -122,7 +122,7 @@
             </StackPanel>
         </ScrollViewer>
 
-        <Border Grid.Row="1" BorderBrush="{StaticResource BorderLightBrush}" BorderThickness="0,1,0,0"
+        <Border Grid.Row="1" BorderBrush="{DynamicResource BorderLightBrush}" BorderThickness="0,1,0,0"
                 Padding="0,10,0,0" DataContext="{Binding InferenceSettings}">
             <StackPanel>
                 <TextBlock Text="{Binding Feedback}" Margin="0,0,0,8" AutomationProperties.LiveSetting="Polite">
@@ -130,7 +130,7 @@
                         <Style TargetType="TextBlock" BasedOn="{StaticResource Hint}">
                             <Style.Triggers>
                                 <DataTrigger Binding="{Binding HasError}" Value="True">
-                                    <Setter Property="Foreground" Value="#B42318"/>
+                                    <Setter Property="Foreground" Value="{DynamicResource ErrorTextBrush}"/>
                                 </DataTrigger>
                             </Style.Triggers>
                         </Style>
@@ -148,10 +148,10 @@
                                         <Setter Property="Template">
                                             <Setter.Value>
                                                 <ControlTemplate TargetType="ui:Button">
-                                                    <Border Background="#E2E8F0" BorderBrush="#CBD5E1" BorderThickness="1"
+                                                    <Border Background="{DynamicResource ButtonDisabledBgBrush}" BorderBrush="{DynamicResource ButtonDisabledBorderBrush}" BorderThickness="1"
                                                             CornerRadius="4" Padding="{TemplateBinding Padding}">
                                                         <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"
-                                                                          TextElement.Foreground="#475569"/>
+                                                                          TextElement.Foreground="{DynamicResource ButtonDisabledFgBrush}"/>
                                                     </Border>
                                                 </ControlTemplate>
                                             </Setter.Value>

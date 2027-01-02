@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using BubuTranslar.Models;
 
 namespace BubuTranslar.Services;
@@ -20,6 +22,9 @@ public static class GrammarCheckService
         public Regex CompiledRegex { get; }
         public Func<Match, string> Replacer { get; }
         public Func<Match, string> ReasonBuilder { get; }
+        public bool RequiresChinese { get; }
+        public string? RequiredLiteral { get; }
+        public StringComparison LiteralComparison { get; }
 
         public RuleDef(
             GrammarIssueKind kind,
@@ -27,13 +32,61 @@ public static class GrammarCheckService
             string pattern,
             Func<Match, string> replacer,
             Func<Match, string> reasonBuilder,
-            RegexOptions options = RegexOptions.IgnoreCase | RegexOptions.Compiled)
+            RegexOptions options = RegexOptions.IgnoreCase | RegexOptions.Compiled,
+            bool requiresChinese = false,
+            string? requiredLiteral = null)
         {
             Kind = kind;
             Category = category;
             CompiledRegex = new Regex(pattern, options);
             Replacer = replacer;
             ReasonBuilder = reasonBuilder;
+            RequiresChinese = requiresChinese;
+            RequiredLiteral = requiredLiteral ?? ExtractLongestRequiredWord(pattern);
+            LiteralComparison = (options & RegexOptions.IgnoreCase) != 0
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+        }
+
+        private static string? ExtractLongestRequiredWord(string pattern)
+        {
+            // Only extract from pure \bword1\s+word2...\b literal-word patterns with no regex metacharacters
+            if (!pattern.StartsWith(@"\b", StringComparison.Ordinal) || !pattern.EndsWith(@"\b", StringComparison.Ordinal))
+                return null;
+
+            string inner = pattern[2..^2];
+            if (inner.Length == 0)
+                return null;
+
+            string? longest = null;
+            int i = 0;
+            while (i < inner.Length)
+            {
+                int start = i;
+                while (i < inner.Length && ((uint)(inner[i] - 'a') <= 'z' - 'a' || (uint)(inner[i] - 'A') <= 'Z' - 'A'))
+                    i++;
+
+                int wordLen = i - start;
+                if (wordLen == 0)
+                    return null;
+
+                if (longest == null || wordLen > longest.Length)
+                    longest = inner.Substring(start, wordLen);
+
+                if (i == inner.Length)
+                    break;
+
+                if (i + 3 <= inner.Length && inner[i] == '\\' && inner[i + 1] == 's' && inner[i + 2] == '+')
+                {
+                    i += 3;
+                }
+                else
+                {
+                    return null;
+                }
+            }
+
+            return longest;
         }
     }
 
@@ -225,14 +278,26 @@ public static class GrammarCheckService
         ["am"] = "was", ["is"] = "was", ["are"] = "were"
     };
 
+    private readonly record struct WordRule(string Replacement, string Reason);
+
+    private static readonly (Dictionary<string, WordRule> Rules, int MinLength, int MaxLength) SingleWordRuleTable = BuildSingleWordRules();
+    private static readonly Dictionary<string, WordRule> SingleWordRules = SingleWordRuleTable.Rules;
+    private static readonly int MinWordRuleLength = SingleWordRuleTable.MinLength;
+    private static readonly int MaxWordRuleLength = SingleWordRuleTable.MaxLength;
     private static readonly List<RuleDef> GrammarRules = BuildGrammarRules();
     private static readonly List<RuleDef> IdiomaticRules = BuildIdiomaticRules();
 
     /// <summary>
     /// 执行纯本地离线语法纠错与地道润色
     /// </summary>
-    public static GrammarCheckResult Analyze(string input, bool enableGrammar = true, bool enablePolish = true)
+    public static GrammarCheckResult Analyze(
+        string input,
+        bool enableGrammar = true,
+        bool enablePolish = true,
+        CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+
         string original = input ?? string.Empty;
         if (string.IsNullOrWhiteSpace(original) || (!enableGrammar && !enablePolish))
         {
@@ -252,17 +317,22 @@ public static class GrammarCheckService
 
         if (enableGrammar)
         {
-            current = ApplyRules(current, GrammarRules, issues);
+            current = ApplySingleWordRules(current, issues, cancellationToken);
+            current = ApplyRules(current, GrammarRules, issues, cancellationToken);
         }
 
         if (enablePolish)
         {
-            current = ApplyRules(current, IdiomaticRules, issues);
+            current = ApplyRules(current, IdiomaticRules, issues, cancellationToken);
         }
+
+        cancellationToken.ThrowIfCancellationRequested();
 
         // 整理多余连续空格（保留换行）
         current = MultiSpaceRegex.Replace(current, " ");
         current = RestoreProtectedSpans(current, protectedMap);
+
+        cancellationToken.ThrowIfCancellationRequested();
 
         // 计算词级 Diff 与可点击 Hunks（绝不对整段画删除线）
         var rawDiff = TextDiffService.ComputeWordDiff(original, current);
@@ -274,6 +344,59 @@ public static class GrammarCheckService
             CorrectedText = current,
             GrammarEnabled = enableGrammar,
             PolishEnabled = enablePolish,
+            DiffTokens = indexedTokens,
+            Hunks = hunks,
+            Issues = issues
+        };
+    }
+
+    /// <summary>
+    /// 在已有本地语法检查结果之上仅叠加本地地道润色规则，避免重复执行 GrammarRules
+    /// </summary>
+    public static GrammarCheckResult ApplyIdiomaticPolish(
+        GrammarCheckResult grammarOnlyResult,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (grammarOnlyResult == null)
+            return new GrammarCheckResult { PolishEnabled = true };
+
+        string original = grammarOnlyResult.OriginalText ?? string.Empty;
+        string baseText = grammarOnlyResult.CorrectedText ?? original;
+        if (string.IsNullOrWhiteSpace(baseText))
+        {
+            return new GrammarCheckResult
+            {
+                OriginalText = original,
+                CorrectedText = baseText,
+                GrammarEnabled = grammarOnlyResult.GrammarEnabled,
+                PolishEnabled = true
+            };
+        }
+
+        var protectedMap = new List<string>();
+        string current = MaskProtectedSpans(baseText, protectedMap);
+        var issues = new List<GrammarIssue>(grammarOnlyResult.Issues);
+
+        current = ApplyRules(current, IdiomaticRules, issues, cancellationToken);
+
+        cancellationToken.ThrowIfCancellationRequested();
+
+        current = MultiSpaceRegex.Replace(current, " ");
+        current = RestoreProtectedSpans(current, protectedMap);
+
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var rawDiff = TextDiffService.ComputeWordDiff(original, current);
+        var (indexedTokens, hunks) = TextDiffService.ExtractDiffHunks(rawDiff, issues);
+
+        return new GrammarCheckResult
+        {
+            OriginalText = original,
+            CorrectedText = current,
+            GrammarEnabled = grammarOnlyResult.GrammarEnabled,
+            PolishEnabled = true,
             DiffTokens = indexedTokens,
             Hunks = hunks,
             Issues = issues
@@ -449,45 +572,191 @@ public static class GrammarCheckService
         return text;
     }
 
-    private static string ApplyRules(string text, List<RuleDef> rules, List<GrammarIssue> issues)
+    private static bool IsRegexWordChar(char c)
+    {
+        if ((uint)(c - 'a') <= 'z' - 'a' ||
+            (uint)(c - 'A') <= 'Z' - 'A' ||
+            (uint)(c - '0') <= '9' - '0' ||
+            c == '_')
+        {
+            return true;
+        }
+
+        if (c < 128)
+            return false;
+
+        return CharUnicodeInfo.GetUnicodeCategory(c) is
+            UnicodeCategory.UppercaseLetter or
+            UnicodeCategory.LowercaseLetter or
+            UnicodeCategory.TitlecaseLetter or
+            UnicodeCategory.ModifierLetter or
+            UnicodeCategory.OtherLetter or
+            UnicodeCategory.NonSpacingMark or
+            UnicodeCategory.DecimalDigitNumber or
+            UnicodeCategory.ConnectorPunctuation;
+    }
+
+    private static string ApplySingleWordRules(
+        string text,
+        List<GrammarIssue> issues,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrEmpty(text))
+            return text;
+
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var lookup = SingleWordRules.GetAlternateLookup<ReadOnlySpan<char>>();
+        ReadOnlySpan<char> span = text.AsSpan();
+        StringBuilder? sb = null;
+        int lastIndex = 0;
+        int i = 0;
+        int len = span.Length;
+
+        while (i < len)
+        {
+            if (!IsRegexWordChar(span[i]))
+            {
+                i++;
+                continue;
+            }
+
+            int start = i;
+            bool allAsciiLetters = true;
+            while (i < len && IsRegexWordChar(span[i]))
+            {
+                char c = span[i];
+                if (!((uint)(c - 'a') <= 'z' - 'a' || (uint)(c - 'A') <= 'Z' - 'A'))
+                {
+                    allAsciiLetters = false;
+                }
+                i++;
+            }
+
+            int tokenLen = i - start;
+            if (!allAsciiLetters || tokenLen < MinWordRuleLength || tokenLen > MaxWordRuleLength)
+                continue;
+
+            ReadOnlySpan<char> tokenSpan = span.Slice(start, tokenLen);
+            if (!lookup.TryGetValue(tokenSpan, out var wordRule))
+                continue;
+
+            string origSpan = text.Substring(start, tokenLen);
+            if (origSpan.Contains('\uE000'))
+                continue;
+
+            string replacement = wordRule.Replacement;
+            if (string.Equals(origSpan, replacement, StringComparison.Ordinal))
+                continue;
+
+            replacement = PreserveLeadingCase(origSpan, replacement, GrammarIssueCategory.Spelling);
+            if (string.Equals(origSpan, replacement, StringComparison.Ordinal))
+                continue;
+
+            issues.Add(new GrammarIssue
+            {
+                Kind = GrammarIssueKind.Grammar,
+                Category = GrammarIssueCategory.Spelling,
+                Original = origSpan,
+                Replacement = replacement,
+                Reason = wordRule.Reason,
+                StartIndex = start,
+                Length = tokenLen
+            });
+
+            sb ??= new StringBuilder(len + 32);
+            sb.Append(text, lastIndex, start - lastIndex);
+            sb.Append(replacement);
+            lastIndex = i;
+        }
+
+        if (sb == null)
+            return text;
+
+        sb.Append(text, lastIndex, len - lastIndex);
+        return sb.ToString();
+    }
+
+    private static bool ContainsChinese(string text)
+    {
+        ReadOnlySpan<char> span = text.AsSpan();
+        for (int i = 0; i < span.Length; i++)
+        {
+            char c = span[i];
+            if (c >= 0x4E00 && c <= 0x9FFF)
+                return true;
+        }
+        return false;
+    }
+
+    private static string ApplyRules(
+        string text,
+        List<RuleDef> rules,
+        List<GrammarIssue> issues,
+        CancellationToken cancellationToken = default)
     {
         string current = text;
+        bool hasChinese = ContainsChinese(current);
 
-        foreach (var rule in rules)
+        for (int r = 0; r < rules.Count; r++)
         {
-            var matches = rule.CompiledRegex.Matches(current);
-            if (matches.Count == 0) continue;
-
-            // 从后往前替换以保持字符偏移稳定
-            for (int i = matches.Count - 1; i >= 0; i--)
+            if ((r & 15) == 0 && cancellationToken.IsCancellationRequested)
             {
-                var m = matches[i];
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+
+            var rule = rules[r];
+            if (rule.RequiresChinese && !hasChinese) continue;
+            if (rule.RequiredLiteral != null && current.IndexOf(rule.RequiredLiteral, rule.LiteralComparison) < 0)
+                continue;
+
+            var m = rule.CompiledRegex.Match(current);
+            if (!m.Success) continue;
+
+            StringBuilder? sb = null;
+            int lastIndex = 0;
+
+            do
+            {
                 string origSpan = m.Value;
-                if (origSpan.Contains('\uE000')) continue;
-
-                string replacement = rule.Replacer(m);
-
-                if (string.Equals(origSpan, replacement, StringComparison.Ordinal))
-                    continue;
-
-                // 保持首字母大写风格（仅针对英文非全大写的句首或专有开头）
-                replacement = PreserveLeadingCase(origSpan, replacement, rule.Category);
-
-                if (string.Equals(origSpan, replacement, StringComparison.Ordinal))
-                    continue;
-
-                issues.Add(new GrammarIssue
+                if (!origSpan.Contains('\uE000'))
                 {
-                    Kind = rule.Kind,
-                    Category = rule.Category,
-                    Original = origSpan,
-                    Replacement = replacement,
-                    Reason = rule.ReasonBuilder(m),
-                    StartIndex = m.Index,
-                    Length = m.Length
-                });
+                    string replacement = rule.Replacer(m);
 
-                current = current[..m.Index] + replacement + current[(m.Index + m.Length)..];
+                    if (!string.Equals(origSpan, replacement, StringComparison.Ordinal))
+                    {
+                        // 保持首字母大写风格（仅针对英文非全大写的句首或专有开头）
+                        replacement = PreserveLeadingCase(origSpan, replacement, rule.Category);
+
+                        if (!string.Equals(origSpan, replacement, StringComparison.Ordinal))
+                        {
+                            issues.Add(new GrammarIssue
+                            {
+                                Kind = rule.Kind,
+                                Category = rule.Category,
+                                Original = origSpan,
+                                Replacement = replacement,
+                                Reason = rule.ReasonBuilder(m),
+                                StartIndex = m.Index,
+                                Length = m.Length
+                            });
+
+                            sb ??= new StringBuilder(current.Length + 32);
+                            sb.Append(current, lastIndex, m.Index - lastIndex);
+                            sb.Append(replacement);
+                            lastIndex = m.Index + m.Length;
+                        }
+                    }
+                }
+
+                m = m.NextMatch();
+            }
+            while (m.Success);
+
+            if (sb != null)
+            {
+                sb.Append(current, lastIndex, current.Length - lastIndex);
+                current = sb.ToString();
             }
         }
 
@@ -744,9 +1013,11 @@ public static class GrammarCheckService
         return true;
     }
 
-    private static List<RuleDef> BuildGrammarRules()
+    private static (Dictionary<string, WordRule> Rules, int MinLength, int MaxLength) BuildSingleWordRules()
     {
-        var rules = new List<RuleDef>();
+        var dict = new Dictionary<string, WordRule>(430, StringComparer.OrdinalIgnoreCase);
+        int minLength = int.MaxValue;
+        int maxLength = 0;
 
         // ── 1. 高频拼写纠错（220+ 高置信度常见英文拼写错误 + 缩略撇号还原）──
         var typos = new (string Wrong, string Right)[]
@@ -860,13 +1131,9 @@ public static class GrammarCheckService
         foreach (var (wrong, right) in typos)
         {
             if (string.Equals(wrong, right, StringComparison.OrdinalIgnoreCase)) continue;
-            rules.Add(new RuleDef(
-                GrammarIssueKind.Grammar,
-                GrammarIssueCategory.Spelling,
-                $@"\b{Regex.Escape(wrong)}\b",
-                _ => right,
-                _ => $"常见拼写错误：应拼写为「{right}」。",
-                IC));
+            dict[wrong] = new WordRule(right, $"常见拼写错误：应拼写为「{right}」。");
+            if (wrong.Length < minLength) minLength = wrong.Length;
+            if (wrong.Length > maxLength) maxLength = wrong.Length;
         }
 
         // 常见遗漏撇号的英文缩略形式
@@ -884,14 +1151,17 @@ public static class GrammarCheckService
 
         foreach (var (wrong, right) in contractions)
         {
-            rules.Add(new RuleDef(
-                GrammarIssueKind.Grammar,
-                GrammarIssueCategory.Spelling,
-                $@"\b{Regex.Escape(wrong)}\b",
-                _ => right,
-                _ => $"缩略形式规范：应添加撇号写作「{right}」。",
-                IC));
+            dict[wrong] = new WordRule(right, $"缩略形式规范：应添加撇号写作「{right}」。");
+            if (wrong.Length < minLength) minLength = wrong.Length;
+            if (wrong.Length > maxLength) maxLength = wrong.Length;
         }
+
+        return (dict, minLength, maxLength);
+    }
+
+    private static List<RuleDef> BuildGrammarRules()
+    {
+        var rules = new List<RuleDef>();
 
         // ── 2. 易混词辨析 (your/you're, loose/lose, then/than, its/it's, to/too, affect/effect 等) ──
         rules.Add(new RuleDef(
@@ -910,13 +1180,15 @@ public static class GrammarCheckService
             GrammarIssueKind.Grammar, GrammarIssueCategory.Confusable,
             @"\b(don't|do\s+not|didn't|did\s+not|will|would|could|might|can't|cannot|may|should|to)\s+loose\b",
             m => $"{m.Groups[1].Value} lose",
-            _ => "易混词：「lose」表示“丢失/输掉”（动词）；「loose」表示“宽松的”（形容词）。"));
+            _ => "易混词：「lose」表示“丢失/输掉”（动词）；「loose」表示“宽松的”（形容词）。",
+            requiredLiteral: "loose"));
 
         rules.Add(new RuleDef(
             GrammarIssueKind.Grammar, GrammarIssueCategory.Confusable,
             @"\b(better|worse|more|less|fewer|bigger|smaller|faster|slower|higher|lower|older|younger|longer|shorter|easier|harder|cheaper|stronger|weaker|smarter|larger|greater|rather|other|earlier|later|closer|further|farther)\s+then\b",
             m => $"{m.Groups[1].Value} than",
-            _ => "易混词：比较级后引出比较对象应使用「than」，而不是表示时间的「then」。"));
+            _ => "易混词：比较级后引出比较对象应使用「than」，而不是表示时间的「then」。",
+            requiredLiteral: "then"));
 
         rules.Add(new RuleDef(
             GrammarIssueKind.Grammar, GrammarIssueCategory.Confusable,
@@ -940,13 +1212,15 @@ public static class GrammarCheckService
             GrammarIssueKind.Grammar, GrammarIssueCategory.Confusable,
             @"\b(should|could|would|must|might|may)\s+of\b",
             m => $"{m.Groups[1].Value} have",
-            _ => "易混表达：情态动词后应接「have」，不能把缩略音 /əv/ 误写为「of」。"));
+            _ => "易混表达：情态动词后应接「have」，不能把缩略音 /əv/ 误写为「of」。",
+            requiredLiteral: "of"));
 
         rules.Add(new RuleDef(
             GrammarIssueKind.Grammar, GrammarIssueCategory.Confusable,
             @"\b(way|far|much|all|and|or|but|so|still|not|already|always|never|often|really|just|quite|slightly|almost|nearly|a\s+bit|a\s+little|is|are|was|were|be|been|being|feel|feels|felt|look|looks|looked|seem|seems|seemed|get|gets|got|become|became|speak|speaks|spoke|walk|walks|walked|run|runs|ran|drive|drives|drove|eat|ate|spend|spent|cost|costs)\s+to\s+(much|many|late|early|big|small|hard|fast|slow|far|tired|busy|expensive|difficult|easy|hot|cold|long|short|old|young|high|low|loud|quiet|heavy|light|bad|good|dark|bright|close|soon|often|little|few)\b",
             m => $"{m.Groups[1].Value} too {m.Groups[2].Value}",
-            m => $"易混词：表示程度“太/过于……”修饰形容词或副词「{m.Groups[2].Value}」时应使用「too」，而不是介词「to」。"));
+            m => $"易混词：表示程度“太/过于……”修饰形容词或副词「{m.Groups[2].Value}」时应使用「too」，而不是介词「to」。",
+            requiredLiteral: "to"));
 
         rules.Add(new RuleDef(
             GrammarIssueKind.Grammar, GrammarIssueCategory.Confusable,
@@ -1823,7 +2097,7 @@ public static class GrammarCheckService
             if (wrong == right) continue;
             rules.Add(new RuleDef(
                 GrammarIssueKind.Grammar, GrammarIssueCategory.ChineseUsage,
-                Regex.Escape(wrong), _ => right, _ => reason, CS));
+                Regex.Escape(wrong), _ => right, _ => reason, CS, requiresChinese: true));
         }
 
         // 中文“的/地/得”高置信度上下文纠错
@@ -1831,13 +2105,13 @@ public static class GrammarCheckService
             GrammarIssueKind.Grammar, GrammarIssueCategory.ChineseUsage,
             @"(慢慢|迅速|认真|仔细|快速|安静|悄悄|轻轻|逐渐|不断|持续|积极|主动|顺利|成功|有效|彻底|充分|准确|清晰|显著|大幅|紧紧|牢牢|默默|偷偷|深深|缓缓)的(说|看|走|跑|写|读|听|想|做|问|答|笑|哭|工作|学习|推进|开展|完成|解决|提升|提高|改善|优化|分析|处理|执行|落实|检查|思考|观察|发现|理解|掌握|增长|下降|变化|发展|推动|支持|配合)",
             m => $"{m.Groups[1].Value}地{m.Groups[2].Value}",
-            m => $"「的/地/得」辨析：状语「{m.Groups[1].Value}」修饰动词「{m.Groups[2].Value}」时应使用土也「地」。", CS));
+            m => $"「的/地/得」辨析：状语「{m.Groups[1].Value}」修饰动词「{m.Groups[2].Value}」时应使用土也「地」。", CS, requiresChinese: true));
 
         rules.Add(new RuleDef(
             GrammarIssueKind.Grammar, GrammarIssueCategory.ChineseUsage,
             @"(说|写|做|跑|走|唱|跳|看|听|学|表现|处理|完成|解决|发展|变化|理解|掌握|准备|配合|设计|控制)(?:的|地)(很好|不错|很棒|非常|十分|极了|清楚|明白|透彻|顺利|漂亮|出色|专业|仔细|认真|干净|彻底|完整|准确|自然|流畅)",
             m => $"{m.Groups[1].Value}得{m.Groups[2].Value}",
-            m => $"「的/地/得」辨析：动词「{m.Groups[1].Value}」后引出程度或状态补语「{m.Groups[2].Value}」时应使用双人「得」。", CS));
+            m => $"「的/地/得」辨析：动词「{m.Groups[1].Value}」后引出程度或状态补语「{m.Groups[2].Value}」时应使用双人「得」。", CS, requiresChinese: true));
 
         // 中文常见语病（双重否定误用、句式杂糅、范围重复）
         var zhGrammarFixes = new (string Pattern, string Replacement, string Reason)[]
@@ -1864,7 +2138,8 @@ public static class GrammarCheckService
                 localPat,
                 m => rx.Replace(m.Value, localRep),
                 m => reason.Replace("$1", m.Groups.Count > 1 ? m.Groups[1].Value : ""),
-                CS));
+                CS,
+                requiresChinese: true));
         }
 
         return rules;
@@ -1992,7 +2267,7 @@ public static class GrammarCheckService
             rules.Add(new RuleDef(
                 GrammarIssueKind.Idiomatic, cat, localPat,
                 m => rx.Replace(m.Value, localRep),
-                _ => reason, CS));
+                _ => reason, CS, requiresChinese: true));
         }
 
         return rules;
