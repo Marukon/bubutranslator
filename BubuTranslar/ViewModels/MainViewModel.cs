@@ -15,6 +15,14 @@ using BubuTranslar.Services;
 
 namespace BubuTranslar.ViewModels;
 
+public enum SettingsTab
+{
+    OutputOptions = 0,
+    InferenceSettings = 1,
+    EngineLogs = 2,
+    ModelDownload = 3
+}
+
 public class RelayCommand(Action<object?> execute, Predicate<object?>? canExecute = null) : ICommand
 {
     private readonly Action<object?> _execute = execute ?? throw new ArgumentNullException(nameof(execute));
@@ -55,6 +63,7 @@ public class MainViewModel : INotifyPropertyChanged
     private string _contextText = string.Empty;
     private string _logsText = string.Empty;
     private bool _isSettingsOpen;
+    private int _selectedSettingsTabIndex = (int)SettingsTab.OutputOptions;
     private bool _isHistoryOpen;
     private bool _isInitialized;
     private bool _isShuttingDown;
@@ -213,6 +222,19 @@ public class MainViewModel : INotifyPropertyChanged
         CopyTargetCommand = new RelayCommand(_ => CopyTargetToClipboard());
         OpenSettingsCommand = new RelayCommand(parameter =>
         {
+            if (TryResolveSettingsTabIndex(parameter, out int tabIndex))
+            {
+                bool wasOpen = IsSettingsOpen;
+                SelectedSettingsTabIndex = tabIndex;
+                IsSettingsOpen = true;
+                IsHistoryOpen = false;
+                if (!wasOpen)
+                {
+                    _ = RefreshVulkanDevicesAsync();
+                }
+                return;
+            }
+
             IsSettingsOpen = !IsSettingsOpen;
             if (IsSettingsOpen)
             {
@@ -346,18 +368,20 @@ public class MainViewModel : INotifyPropertyChanged
     public async Task InitializeAsync()
     {
         _isInitialized = true;
-        var defaultModel = Models.FirstOrDefault(m => m.IsRecommended) ?? Models.FirstOrDefault();
-        if (defaultModel != null)
+        var startupModel = ResolvePreferredModel(Models, _config.SelectedModelFileName);
+        if (startupModel != null)
         {
-            _selectedModel = defaultModel;
+            _selectedModel = startupModel;
             OnPropertyChanged(nameof(SelectedModel));
             InferenceSettings.NotifyModelChanged();
-            await _backendManager.StartBackendAsync(defaultModel, _config);
+            await _backendManager.StartBackendAsync(startupModel, _config);
         }
         else
         {
-            // 如果本地没有任何模型，自动打开设置抽屉引导下载
+            // 如果本地没有任何模型，自动打开设置抽屉并切换到模型下载页引导下载
+            SelectedSettingsTabIndex = (int)SettingsTab.ModelDownload;
             IsSettingsOpen = true;
+            IsHistoryOpen = false;
             _ = RefreshVulkanDevicesAsync();
         }
     }
@@ -377,13 +401,91 @@ public class MainViewModel : INotifyPropertyChanged
             Models.Add(m);
         }
 
-        if (Models.Count > 0 && SelectedModel == null)
+        if (Models.Count == 0)
         {
-            SelectedModel = Models.FirstOrDefault(m => m.IsRecommended) ?? Models[0];
+            if (_selectedModel != null)
+            {
+                _selectedModel = null;
+                OnPropertyChanged(nameof(SelectedModel));
+                InferenceSettings.NotifyModelChanged();
+            }
+        }
+        else if (SelectedModel == null)
+        {
+            SelectedModel = ResolvePreferredModel(Models, _config.SelectedModelFileName);
+        }
+        else if (!Models.Contains(SelectedModel))
+        {
+            var matchingCurrent = Models.FirstOrDefault(m =>
+                string.Equals(m.FileName, SelectedModel.FileName, StringComparison.OrdinalIgnoreCase));
+            if (matchingCurrent != null)
+            {
+                _selectedModel = matchingCurrent;
+                OnPropertyChanged(nameof(SelectedModel));
+                InferenceSettings.NotifyModelChanged();
+            }
+            else
+            {
+                SelectedModel = ResolvePreferredModel(Models, _config.SelectedModelFileName);
+            }
         }
 
         UpdateDownloadableModelsStatus();
         OnPropertyChanged(nameof(HasNoModels));
+    }
+
+    internal static ModelInfo? ResolvePreferredModel(IEnumerable<ModelInfo> models, string? savedModelFileName)
+    {
+        var modelList = models as IList<ModelInfo> ?? models.ToList();
+        if (modelList.Count == 0)
+        {
+            return null;
+        }
+
+        if (!string.IsNullOrWhiteSpace(savedModelFileName))
+        {
+            var savedFileName = savedModelFileName.Trim();
+            var savedMatch = modelList.FirstOrDefault(m =>
+                string.Equals(m.FileName, savedFileName, StringComparison.OrdinalIgnoreCase));
+            if (savedMatch != null)
+            {
+                return savedMatch;
+            }
+        }
+
+        return modelList.FirstOrDefault(m => m.IsRecommended) ?? modelList[0];
+    }
+
+    internal static bool TryResolveSettingsTabIndex(object? parameter, out int tabIndex)
+    {
+        const int minTabIndex = (int)SettingsTab.OutputOptions;
+        const int maxTabIndex = (int)SettingsTab.ModelDownload;
+
+        switch (parameter)
+        {
+            case SettingsTab tab when Enum.IsDefined(tab):
+                tabIndex = (int)tab;
+                return true;
+            case int index when index >= minTabIndex && index <= maxTabIndex:
+                tabIndex = index;
+                return true;
+            case string raw when !string.IsNullOrWhiteSpace(raw):
+                var trimmed = raw.Trim();
+                if (int.TryParse(trimmed, out int parsedIndex) && parsedIndex >= minTabIndex && parsedIndex <= maxTabIndex)
+                {
+                    tabIndex = parsedIndex;
+                    return true;
+                }
+                if (Enum.TryParse<SettingsTab>(trimmed, ignoreCase: true, out var parsedTab) && Enum.IsDefined(parsedTab))
+                {
+                    tabIndex = (int)parsedTab;
+                    return true;
+                }
+                break;
+        }
+
+        tabIndex = (int)SettingsTab.OutputOptions;
+        return false;
     }
 
     private void UpdateDownloadableModelsStatus()
@@ -600,6 +702,12 @@ public class MainViewModel : INotifyPropertyChanged
     {
         get => _isSettingsOpen;
         set => SetField(ref _isSettingsOpen, value);
+    }
+
+    public int SelectedSettingsTabIndex
+    {
+        get => _selectedSettingsTabIndex;
+        set => SetField(ref _selectedSettingsTabIndex, value);
     }
 
     public bool IsHistoryOpen

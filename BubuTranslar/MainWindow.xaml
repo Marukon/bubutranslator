@@ -96,7 +96,9 @@
                     <TextBlock Text="⚠️ 未检测到本地混元模型，请点击右侧「魔搭下载」通过内置 aria2 极速下载官方推荐模型！" 
                                Foreground="#B45309" FontWeight="SemiBold" FontSize="13" VerticalAlignment="Center"/>
                 </StackPanel>
-                <ui:Button Command="{Binding OpenSettingsCommand}" HorizontalAlignment="Right" Appearance="Primary" Height="28" Padding="10,0">
+                <ui:Button Command="{Binding OpenSettingsCommand}"
+                           CommandParameter="{x:Static vm:SettingsTab.ModelDownload}"
+                           HorizontalAlignment="Right" Appearance="Primary" Height="28" Padding="10,0">
                     <TextBlock Text="📥 前往魔搭下载" FontSize="12"/>
                 </ui:Button>
             </Grid>
@@ -1012,7 +1014,10 @@
                     </Grid>
 
                     <!-- 选项卡：输出选项、推理设置、引擎日志、模型下载 -->
-                    <TabControl Grid.Row="1" BorderThickness="0" Background="Transparent">
+                    <TabControl Grid.Row="1"
+                                BorderThickness="0"
+                                Background="Transparent"
+                                SelectedIndex="{Binding SelectedSettingsTabIndex, Mode=TwoWay}">
                         <!-- Tab 1: 输出选项 (第一页) -->
                         <TabItem Header="📖 输出选项">
                             <ScrollViewer VerticalScrollBarVisibility="Auto" Margin="0,8,0,0">
