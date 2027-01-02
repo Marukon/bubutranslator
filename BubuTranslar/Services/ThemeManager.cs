@@ -26,6 +26,7 @@ public static class ThemeManager
 
         if (isDark)
         {
+            SetBrush(res, "AccentBrandBrush", "#60A5FA");
             SetBrush(res, "AppCanvasBrush", "#0F172A");
             SetBrush(res, "TopBarBrush", "#1E293B");
             SetBrush(res, "TopBarBorderBrush", "#334155");
@@ -49,9 +50,35 @@ public static class ThemeManager
             SetBrush(res, "TargetComboBgBrush", "#182C26");
 
             SetBrush(res, "SurfaceCardBrush", "#1E293B");
+            SetBrush(res, "SurfaceSubtleBrush", "#273549");
             SetBrush(res, "SurfaceElevatedBrush", "#1F2937");
             SetBrush(res, "BorderLightBrush", "#334155");
+            SetBrush(res, "BorderStrongBrush", "#475569");
             SetBrush(res, "DrawerBgBrush", "#1E293B");
+            SetBrush(res, "InputBgBrush", "#0F172A");
+            SetBrush(res, "InputBorderBrush", "#334155");
+
+            // 警告横幅与语义徽章
+            SetBrush(res, "WarningBannerBgBrush", "#3B2A12");
+            SetBrush(res, "WarningBannerBorderBrush", "#B45309");
+            SetBrush(res, "WarningBannerFgBrush", "#FDE68A");
+            SetBrush(res, "AccentBadgeBgBrush", "#312E81");
+            SetBrush(res, "AccentBadgeFgBrush", "#C7D2FE");
+            SetBrush(res, "AccentHighlightFgBrush", "#818CF8");
+            SetBrush(res, "AccentBannerBgBrush", "#1E2547");
+            SetBrush(res, "AccentBannerBorderBrush", "#4338CA");
+            SetBrush(res, "SuccessBadgeBgBrush", "#064E3B");
+            SetBrush(res, "SuccessBadgeFgBrush", "#6EE7B7");
+            SetBrush(res, "DictBadgeBgBrush", "#134E4A");
+            SetBrush(res, "DictBadgeFgBrush", "#5EEAD4");
+            SetBrush(res, "DictWordBgBrush", "#113B38");
+            SetBrush(res, "DictWordFgBrush", "#99F6E4");
+
+            // 错误反馈与禁用按钮
+            SetBrush(res, "ErrorTextBrush", "#F87171");
+            SetBrush(res, "ButtonDisabledBgBrush", "#273549");
+            SetBrush(res, "ButtonDisabledBorderBrush", "#334155");
+            SetBrush(res, "ButtonDisabledFgBrush", "#94A3B8");
 
             // 行内 Diff 高亮
             SetBrush(res, "DiffDelBgBrush", "#4C1D24");
@@ -68,6 +95,7 @@ public static class ThemeManager
         }
         else
         {
+            SetBrush(res, "AccentBrandBrush", "#2563EB");
             SetBrush(res, "AppCanvasBrush", "#F8FAFC");
             SetBrush(res, "TopBarBrush", "#F8FAFC");
             SetBrush(res, "TopBarBorderBrush", "#E2E8F0");
@@ -91,9 +119,35 @@ public static class ThemeManager
             SetBrush(res, "TargetComboBgBrush", "#ECFDF5");
 
             SetBrush(res, "SurfaceCardBrush", "#F8FAFC");
+            SetBrush(res, "SurfaceSubtleBrush", "#F1F5F9");
             SetBrush(res, "SurfaceElevatedBrush", "#FFFFFF");
             SetBrush(res, "BorderLightBrush", "#E2E8F0");
+            SetBrush(res, "BorderStrongBrush", "#CBD5E1");
             SetBrush(res, "DrawerBgBrush", "#FFFFFF");
+            SetBrush(res, "InputBgBrush", "#FFFFFF");
+            SetBrush(res, "InputBorderBrush", "#E2E8F0");
+
+            // 警告横幅与语义徽章
+            SetBrush(res, "WarningBannerBgBrush", "#FEF3C7");
+            SetBrush(res, "WarningBannerBorderBrush", "#FCD34D");
+            SetBrush(res, "WarningBannerFgBrush", "#B45309");
+            SetBrush(res, "AccentBadgeBgBrush", "#E0E7FF");
+            SetBrush(res, "AccentBadgeFgBrush", "#4338CA");
+            SetBrush(res, "AccentHighlightFgBrush", "#4F46E5");
+            SetBrush(res, "AccentBannerBgBrush", "#EEF2FF");
+            SetBrush(res, "AccentBannerBorderBrush", "#C7D2FE");
+            SetBrush(res, "SuccessBadgeBgBrush", "#D1FAE5");
+            SetBrush(res, "SuccessBadgeFgBrush", "#065F46");
+            SetBrush(res, "DictBadgeBgBrush", "#CCFBF1");
+            SetBrush(res, "DictBadgeFgBrush", "#0D9488");
+            SetBrush(res, "DictWordBgBrush", "#F0FDFA");
+            SetBrush(res, "DictWordFgBrush", "#0F766E");
+
+            // 错误反馈与禁用按钮
+            SetBrush(res, "ErrorTextBrush", "#B42318");
+            SetBrush(res, "ButtonDisabledBgBrush", "#E2E8F0");
+            SetBrush(res, "ButtonDisabledBorderBrush", "#CBD5E1");
+            SetBrush(res, "ButtonDisabledFgBrush", "#475569");
 
             // 行内 Diff 高亮
             SetBrush(res, "DiffDelBgBrush", "#FFE4E6");

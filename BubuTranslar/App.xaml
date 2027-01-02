@@ -39,9 +39,35 @@
             <SolidColorBrush x:Key="TargetComboBgBrush" Color="#ECFDF5" />
 
             <SolidColorBrush x:Key="SurfaceCardBrush" Color="#F8FAFC" />
+            <SolidColorBrush x:Key="SurfaceSubtleBrush" Color="#F1F5F9" />
             <SolidColorBrush x:Key="SurfaceElevatedBrush" Color="#FFFFFF" />
             <SolidColorBrush x:Key="BorderLightBrush" Color="#E2E8F0" />
+            <SolidColorBrush x:Key="BorderStrongBrush" Color="#CBD5E1" />
             <SolidColorBrush x:Key="DrawerBgBrush" Color="#FFFFFF" />
+            <SolidColorBrush x:Key="InputBgBrush" Color="#FFFFFF" />
+            <SolidColorBrush x:Key="InputBorderBrush" Color="#E2E8F0" />
+
+            <!-- 警告横幅与语义徽章 Token -->
+            <SolidColorBrush x:Key="WarningBannerBgBrush" Color="#FEF3C7" />
+            <SolidColorBrush x:Key="WarningBannerBorderBrush" Color="#FCD34D" />
+            <SolidColorBrush x:Key="WarningBannerFgBrush" Color="#B45309" />
+            <SolidColorBrush x:Key="AccentBadgeBgBrush" Color="#E0E7FF" />
+            <SolidColorBrush x:Key="AccentBadgeFgBrush" Color="#4338CA" />
+            <SolidColorBrush x:Key="AccentHighlightFgBrush" Color="#4F46E5" />
+            <SolidColorBrush x:Key="AccentBannerBgBrush" Color="#EEF2FF" />
+            <SolidColorBrush x:Key="AccentBannerBorderBrush" Color="#C7D2FE" />
+            <SolidColorBrush x:Key="SuccessBadgeBgBrush" Color="#D1FAE5" />
+            <SolidColorBrush x:Key="SuccessBadgeFgBrush" Color="#065F46" />
+            <SolidColorBrush x:Key="DictBadgeBgBrush" Color="#CCFBF1" />
+            <SolidColorBrush x:Key="DictBadgeFgBrush" Color="#0D9488" />
+            <SolidColorBrush x:Key="DictWordBgBrush" Color="#F0FDFA" />
+            <SolidColorBrush x:Key="DictWordFgBrush" Color="#0F766E" />
+
+            <!-- 错误反馈与禁用按钮 Token -->
+            <SolidColorBrush x:Key="ErrorTextBrush" Color="#B42318" />
+            <SolidColorBrush x:Key="ButtonDisabledBgBrush" Color="#E2E8F0" />
+            <SolidColorBrush x:Key="ButtonDisabledBorderBrush" Color="#CBD5E1" />
+            <SolidColorBrush x:Key="ButtonDisabledFgBrush" Color="#475569" />
 
             <!-- 行内 Diff 高亮 Token -->
             <SolidColorBrush x:Key="DiffDelBgBrush" Color="#FFE4E6" />
