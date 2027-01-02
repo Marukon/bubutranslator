@@ -55,6 +55,12 @@ public class MainViewModel : INotifyPropertyChanged
     private string _contextText = string.Empty;
     private string _logsText = string.Empty;
     private bool _isSettingsOpen;
+    private const int LogRefreshIntervalMs = 250;
+    private int _logsDirty;
+    private int _logFlushScheduled;
+    private readonly object _logTimerLock = new();
+    private readonly Timer _logRefreshTimer;
+    private bool _logTimerDisposed;
     private bool _isHistoryOpen;
     private bool _isInitialized;
     private bool _isShuttingDown;
@@ -84,6 +90,7 @@ public class MainViewModel : INotifyPropertyChanged
 
     public MainViewModel()
     {
+        _logRefreshTimer = new Timer(OnLogRefreshTimerElapsed, null, Timeout.Infinite, Timeout.Infinite);
         _config = TranslationConfig.Load();
         HardwareInfo = HardwareService.DetectHardware();
         InferenceSettings = new InferenceSettingsViewModel(_config, HardwareInfo.RecommendedThreads,
@@ -135,16 +142,28 @@ public class MainViewModel : INotifyPropertyChanged
             catch { }
         };
 
-        _backendManager.LogReceived += (log) =>
+        _backendManager.LogReceived += (_) =>
         {
-            try
+            Interlocked.Exchange(ref _logsDirty, 1);
+            if (!Volatile.Read(ref _isSettingsOpen) || Volatile.Read(ref _isShuttingDown))
             {
-                Application.Current?.Dispatcher?.InvokeAsync(() =>
-                {
-                    LogsText = string.Join(Environment.NewLine, _backendManager.RecentLogs);
-                });
+                return;
             }
-            catch { }
+
+            if (Interlocked.CompareExchange(ref _logFlushScheduled, 1, 0) == 0)
+            {
+                lock (_logTimerLock)
+                {
+                    if (!_logTimerDisposed && Volatile.Read(ref _isSettingsOpen) && !Volatile.Read(ref _isShuttingDown))
+                    {
+                        _logRefreshTimer.Change(LogRefreshIntervalMs, Timeout.Infinite);
+                    }
+                    else
+                    {
+                        Interlocked.Exchange(ref _logFlushScheduled, 0);
+                    }
+                }
+            }
         };
 
         // 绑定 aria2 下载事件
@@ -598,8 +617,65 @@ public class MainViewModel : INotifyPropertyChanged
 
     public bool IsSettingsOpen
     {
-        get => _isSettingsOpen;
-        set => SetField(ref _isSettingsOpen, value);
+        get => Volatile.Read(ref _isSettingsOpen);
+        set
+        {
+            if (Volatile.Read(ref _isSettingsOpen) == value) return;
+            Volatile.Write(ref _isSettingsOpen, value);
+            OnPropertyChanged();
+            if (value)
+            {
+                RefreshLogsText();
+            }
+            else
+            {
+                CancelScheduledLogRefresh();
+            }
+        }
+    }
+
+    private void RefreshLogsText()
+    {
+        Interlocked.Exchange(ref _logsDirty, 0);
+        LogsText = string.Join(Environment.NewLine, _backendManager.RecentLogs);
+    }
+
+    private void CancelScheduledLogRefresh()
+    {
+        lock (_logTimerLock)
+        {
+            if (!_logTimerDisposed)
+            {
+                _logRefreshTimer.Change(Timeout.Infinite, Timeout.Infinite);
+            }
+        }
+        Interlocked.Exchange(ref _logFlushScheduled, 0);
+    }
+
+    private void OnLogRefreshTimerElapsed(object? state)
+    {
+        Interlocked.Exchange(ref _logFlushScheduled, 0);
+        if (!Volatile.Read(ref _isSettingsOpen) || Volatile.Read(ref _isShuttingDown))
+        {
+            return;
+        }
+        if (Volatile.Read(ref _logsDirty) == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            Application.Current?.Dispatcher?.InvokeAsync(() =>
+            {
+                if (!Volatile.Read(ref _isSettingsOpen) || Volatile.Read(ref _isShuttingDown))
+                {
+                    return;
+                }
+                RefreshLogsText();
+            });
+        }
+        catch { }
     }
 
     public bool IsHistoryOpen
@@ -1891,7 +1967,15 @@ public class MainViewModel : INotifyPropertyChanged
 
     public void Shutdown()
     {
-        _isShuttingDown = true;
+        Volatile.Write(ref _isShuttingDown, true);
+        lock (_logTimerLock)
+        {
+            if (!_logTimerDisposed)
+            {
+                _logTimerDisposed = true;
+                _logRefreshTimer.Dispose();
+            }
+        }
         _realtimeDebounceCts?.Cancel();
         _translationCts?.Cancel();
         _grammarPolishCts?.Cancel();
