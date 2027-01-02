@@ -793,18 +793,17 @@ public class MainViewModel : INotifyPropertyChanged
         {
             if (SetField(ref _customModelUrl, value))
             {
+                CustomDownloadError = string.Empty;
                 if (!string.IsNullOrWhiteSpace(value) && string.IsNullOrWhiteSpace(_customModelFileName))
                 {
-                    try
+                    if (Aria2DownloadManager.TryValidateDownloadUrl(value.Trim(), out Uri? uri, out _))
                     {
-                        var uri = new Uri(value.Trim());
-                        string fn = Path.GetFileName(uri.LocalPath);
-                        if (!string.IsNullOrEmpty(fn) && fn.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase))
+                        string fn = Path.GetFileName(uri!.LocalPath);
+                        if (Aria2DownloadManager.TryValidateFileName(fn, out _))
                         {
                             CustomModelFileName = fn;
                         }
                     }
-                    catch { }
                 }
                 CommandManager.InvalidateRequerySuggested();
             }
@@ -819,10 +818,26 @@ public class MainViewModel : INotifyPropertyChanged
         {
             if (SetField(ref _customModelFileName, value))
             {
+                CustomDownloadError = string.Empty;
                 CommandManager.InvalidateRequerySuggested();
             }
         }
     }
+
+    private string _customDownloadError = string.Empty;
+    public string CustomDownloadError
+    {
+        get => _customDownloadError;
+        set
+        {
+            if (SetField(ref _customDownloadError, value))
+            {
+                OnPropertyChanged(nameof(HasCustomDownloadError));
+            }
+        }
+    }
+
+    public bool HasCustomDownloadError => !string.IsNullOrWhiteSpace(_customDownloadError);
 
     public bool IsCurrentDictionary => CurrentTranslationMode switch
     {
@@ -1093,28 +1108,35 @@ public class MainViewModel : INotifyPropertyChanged
         string url = CustomModelUrl.Trim();
         string fileName = CustomModelFileName.Trim();
 
-        if (string.IsNullOrEmpty(fileName))
+        if (!Aria2DownloadManager.TryValidateDownloadUrl(url, out Uri? validatedUri, out string urlError))
         {
-            try
-            {
-                var uri = new Uri(url);
-                fileName = Path.GetFileName(uri.LocalPath);
-                if (string.IsNullOrEmpty(fileName) || !fileName.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase))
-                {
-                    fileName = "custom-model.gguf";
-                }
-            }
-            catch
-            {
-                fileName = "custom-model.gguf";
-            }
+            IsDownloading = false;
+            CustomDownloadError = $"❌ {urlError}";
+            DownloadSpeedText = CustomDownloadError;
+            return;
         }
 
-        if (!fileName.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase))
+        if (string.IsNullOrEmpty(fileName))
+        {
+            string derivedFileName = Path.GetFileName(validatedUri!.LocalPath);
+            fileName = Aria2DownloadManager.TryValidateFileName(derivedFileName, out _)
+                ? derivedFileName
+                : "custom-model.gguf";
+        }
+        else if (!fileName.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase))
         {
             fileName += ".gguf";
         }
 
+        if (!Aria2DownloadManager.TryValidateFileName(fileName, out string fileNameError))
+        {
+            IsDownloading = false;
+            CustomDownloadError = $"❌ {fileNameError}";
+            DownloadSpeedText = CustomDownloadError;
+            return;
+        }
+
+        CustomDownloadError = string.Empty;
         CustomModelFileName = fileName;
 
         CurrentDownloadingModel = null;
@@ -1124,7 +1146,7 @@ public class MainViewModel : INotifyPropertyChanged
         DownloadSpeedText = "正在初始化 aria2 连接...";
 
         string targetDir = BackendManager.ResolveModelDirectory(_config.ModelDirectory);
-        await _downloadManager.StartDownloadAsync(url, targetDir, fileName);
+        await _downloadManager.StartDownloadAsync(validatedUri!.AbsoluteUri, targetDir, fileName);
     }
 
     public async Task ExecuteTranslateAsync()

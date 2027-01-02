@@ -1163,6 +1163,10 @@
                                             </Grid>
 
                                             <TextBlock Text="💡 提示：粘贴下载直链后会自动推导文件名；内置 16 线程 aria2 断点续传极速拉取。" FontSize="11" Foreground="#94A3B8"/>
+                                            <TextBlock Text="{Binding CustomDownloadError}"
+                                                       Visibility="{Binding HasCustomDownloadError, Converter={StaticResource BooleanToVisibilityConverter}}"
+                                                       FontSize="11" Foreground="#DC2626" FontWeight="Medium"
+                                                       TextWrapping="Wrap" Margin="0,6,0,0"/>
                                         </StackPanel>
                                     </Border>
 
